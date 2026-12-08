@@ -248,6 +248,27 @@ assert.equal(restoreStatus.result.sessions.length, 1)
 assert.equal(restoreStatus.result.sessions[0].originalId, target.action.args.id, 'the tapped session is the one restored')
 assert.ok(restoreStatus.result.unselected > 0, 'untouched sessions reported as unselected')
 
+// settings are restored from their own entry, and must not write session copies
+const settingsRows = registered.panels.backup.view({}, { locale: 'zh-CN' }).children
+  .filter((node) => node.type === 'list')
+  .flatMap((node) => node.items)
+const settingsRow = settingsRows.find((item) => item.action?.id === 'restoreSettings')
+assert.ok(settingsRow, 'backup with settings offers 恢复设置')
+const armed = registered.panels.backup.actions.restoreSettings({}, { value: { scope: 'low' } })
+assert.equal(armed.refresh, true)
+const armedRow = registered.panels.backup.view({}, { locale: 'zh-CN' }).children
+  .filter((node) => node.type === 'list')
+  .flatMap((node) => node.items)
+  .find((item) => item.action?.id === 'restoreSettings')
+assert.match(armedRow.subtitle, /再点一次/)
+const settingsStartedAt = new Date().toISOString()
+const settingsStart = registered.panels.backup.actions.restoreSettings({}, { value: { scope: 'low' } })
+assert.equal(typeof settingsStart.toast, 'string')
+const settingsJob = await waitForJob('restore', settingsStartedAt)
+assert.equal(settingsJob.result.settingsOnly, true)
+assert.equal(settingsJob.result.restored, 0, 'settings-only writes no sessions')
+assert.ok(settingsJob.result.settings.restored >= 1, 'settings were restored')
+
 const exportSession = registered.handlers['export-session']({ sessionId: id })
 assert.equal(typeof exportSession.toast, 'string')
 

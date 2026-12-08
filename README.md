@@ -127,6 +127,13 @@ node "/sdcard/Download/DSH-Go/cli/bin/dshgo-backup.mjs" restore <归档名> --se
 **永不包含**：`.credentials.yaml`、`sessions/.dsh-go-lifecycle/`、`session.lock`、`package.json`、
 `node_modules`、`skills/`、缓存与搜索索引。附件暂不支持备份。
 
+面板里选中备份后会出现「恢复设置」和「恢复引擎设置」两行（两段确认）：前者只写 `ui.json` / `AGENTS.md`，
+后者写渠道补丁、MCP、工作区（需重启引擎）。也可以只恢复设置、不写会话：
+
+```sh
+node bin/dshgo-backup.mjs restore <归档> --settings-only --settings ui,agents
+```
+
 设置恢复默认只做 `ui.json` / `AGENTS.md`；引擎侧设置（渠道补丁、MCP、工作区列表）需要显式加参数：
 
 ```sh
@@ -145,7 +152,7 @@ node bin/dshgo-backup.mjs list [--rebuild]
 node bin/dshgo-backup.mjs sync
 node bin/dshgo-backup.mjs delete <归档名>
 node bin/dshgo-backup.mjs verify <归档>
-node bin/dshgo-backup.mjs restore <归档> [--settings default|none|ui,agents] [--allow-engine] [--force]
+node bin/dshgo-backup.mjs restore <归档> [--settings default|none|ui,agents] [--allow-engine] [--force] [--settings-only]
 node bin/dshgo-backup.mjs rollback <restoreId>
 node bin/dshgo-backup.mjs status [jobId]
 ```
@@ -155,7 +162,7 @@ node bin/dshgo-backup.mjs status [jobId]
 ## 已知限制
 
 - 附件不备份：恢复后历史图片/文件可能不显示。
-- 设置恢复后需要重启引擎（引擎侧）或重启 App（界面）。
+- 设置恢复后需要重启引擎（引擎侧）或重启 App（界面）；设置可以单独恢复（面板两行入口或 `--settings-only`）。
 - 凭据不备份：换机后模型渠道要重填 Key。但如果 `AGENTS.md` 或设置文件里手写了 Key，
   备份会原样打包（导出时会给出告警，不会静默）。
 - 跨 DSH 大版本不迁移：会话格式不是 v4 直接拒绝。

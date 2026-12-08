@@ -500,6 +500,19 @@ test('sync from the published CLI copy does not copy onto itself', () => {
 
 // --- regressions from the independent review ---
 
+function countSessions(home) {
+  const root = join(home, 'sessions')
+  if (!existsSync(root)) return 0
+  let count = 0
+  for (const project of readdirSync(root, { withFileTypes: true })) {
+    if (!project.isDirectory()) continue
+    for (const session of readdirSync(join(root, project.name), { withFileTypes: true })) {
+      if (session.isDirectory()) count++
+    }
+  }
+  return count
+}
+
 function freshHome(name) {
   const home = join(ROOT, name)
   rmSync(home, { recursive: true, force: true })
@@ -556,6 +569,21 @@ test('failed settings make the restore partial instead of done', () => {
   assert.ok(rest.result.report.warnings.some((warning) => warning.includes('设置')))
   const status = cli(['status'], home)
   assert.equal(status.result.status.state, 'partial')
+})
+
+test('--settings-only restores settings and leaves sessions alone', () => {
+  const home = freshHome('settingsonly')
+  mkdirSync(join(home, 'dsh-go'), { recursive: true })
+  writeFileSync(join(home, 'dsh-go', 'ui.json'), '{"theme":"old"}')
+  const exp = cli(['export', '--settings', 'ui', '--no-mirror'], home)
+  writeFileSync(join(home, 'dsh-go', 'ui.json'), '{"theme":"new"}')
+  const before = countSessions(home)
+  const res = cli(['restore', exp.result.name, '--settings-only', '--settings', 'ui'], home)
+  assert.equal(res.result.settingsOnly, true)
+  assert.equal(res.result.report.sessions.length, 0)
+  assert.equal(res.result.summary.restored, 1)
+  assert.equal(JSON.parse(readFileSync(join(home, 'dsh-go', 'ui.json'), 'utf8')).theme, 'old')
+  assert.equal(countSessions(home), before)
 })
 
 test('rollback lets the same archive be restored again', () => {

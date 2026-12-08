@@ -76,7 +76,7 @@ class CliError extends Error {
 
 // Any flag not listed here is a typo, not a new feature: the CLI is a write tool,
 // so silently ignoring `--sesion` would restore every session instead of one.
-const BOOLEAN_OPTIONS = new Set(['json', 'force', 'rebuild', 'allow-engine', 'include-no-cwd', 'allow-orphan', 'no-mirror'])
+const BOOLEAN_OPTIONS = new Set(['json', 'force', 'rebuild', 'allow-engine', 'include-no-cwd', 'allow-orphan', 'no-mirror', 'settings-only'])
 const VALUE_OPTIONS = new Set(['dsh-home', 'session', 'settings', 'job', 'out', 'archive', 'keep-full', 'keep-session'])
 
 function parseArgs(argv) {
@@ -896,7 +896,7 @@ async function cmdSync({ options }) {
 
 async function cmdRestore({ options, positional }) {
   const target = positional[0]
-  if (!target) throw new CliError('用法：restore <归档> [--session <id,...|all>] [--settings ui,agents] [--allow-engine] [--force]')
+  if (!target) throw new CliError('用法：restore <归档> [--session <id,...|all>] [--settings ui,agents] [--allow-engine] [--force] [--settings-only]')
   if (!supported()) throw new CliError('当前 Node 不支持 zstd，无法读写会话', 3)
   const dshHome = resolveDshHome(options['dsh-home'])
   const layout = backupLayout(dshHome)
@@ -915,12 +915,20 @@ async function cmdRestore({ options, positional }) {
     const manifest = verified.manifest
 
     writeStatus(layout, job.id, { phase: 'plan', progress: 20 })
+    // --settings-only: restore settings and never touch sessions, so the panel can
+    // offer "恢复设置" without writing a second copy of every conversation
+    const settingsOnly = options['settings-only'] === true
+    if (settingsOnly && options.session !== undefined) {
+      throw new CliError('--settings-only 不能和 --session 一起用', 3)
+    }
     const targetCompression = detectRootCompression(dshHome)
     if (targetCompression === null) throw new CliError('目标会话目录同时存在 zstd 与 none 两种文件，配置异常，已拒绝恢复', 3)
     const sourceCompression = manifest.sessions.find((entry) => entry.file.endsWith('.zstd')) ? 'zstd' : 'none'
     const compression = targetCompression
-    const free = freeBytes(dshHome)
-    if (free !== null && free < manifest.totals.bytes * 2.2) throw new CliError('剩余空间不足（恢复需要约两倍归档大小）', 5)
+    if (!settingsOnly) {
+      const free = freeBytes(dshHome)
+      if (free !== null && free < manifest.totals.bytes * 2.2) throw new CliError('剩余空间不足（恢复需要约两倍归档大小）', 5)
+    }
 
     // --session picks a subset of the archive: restore stays additive, so this is
     // only about not writing sessions the user does not want right now.
@@ -936,13 +944,15 @@ async function cmdRestore({ options, positional }) {
       }
     }
 
+    let written = []
+    const skipped = []
+    const unselected = []
+    if (!settingsOnly) {
     const ledger = loadLedger(layout)
     const already = new Set(ledger.entries
       .filter((entry) => entry.archiveSha256 === verified.sha256)
       .flatMap((entry) => entry.sessions.map((item) => item.originalId)))
     const sessionPlan = []
-    const skipped = []
-    const unselected = []
     const idMap = new Map()
     for (const entry of manifest.sessions) {
       if (sessionFilter !== null && !sessionFilter.has(entry.originalId)) {
@@ -990,7 +1000,6 @@ async function cmdRestore({ options, positional }) {
     if (ready.length === 0) throw new CliError('没有可恢复的会话（工作区缺失或已恢复过）', 3)
 
     writeStatus(layout, job.id, { phase: 'apply', progress: 45 })
-    const written = []
     for (const item of ready) {
       const dir = sessionDir(join(dshHome, 'sessions'), item.cwd === undefined ? undefined : item.cwd, item.newId)
       mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -1025,12 +1034,17 @@ async function cmdRestore({ options, positional }) {
       })
       if (item.log.header.agentPreset !== undefined) missingPresets.add(item.log.header.agentPreset)
     }
+    }
 
     let settingResults = []
-    if (options.settings && options.settings !== 'none') {
-      const keys = options.settings === 'default'
+    // settings-only defaults to the low-risk pair instead of "nothing selected"
+    const settingsArg = options.settings === undefined
+      ? (settingsOnly ? 'default' : undefined)
+      : options.settings
+    if (settingsArg && settingsArg !== 'none') {
+      const keys = settingsArg === 'default'
         ? undefined
-        : String(options.settings).split(',').map((key) => key.trim()).filter(Boolean)
+        : String(settingsArg).split(',').map((key) => key.trim()).filter(Boolean)
       const selected = settingsForRestore(keys)
       settingResults = restoreSettings({
         dshHome,
@@ -1061,7 +1075,7 @@ async function cmdRestore({ options, positional }) {
       compression: { source: sourceCompression, target: compression, remapped: sourceCompression !== compression },
       rollbackDir,
       warnings: [
-        '会话已写入磁盘；App 列表可能需要重新进入或重启引擎才会出现',
+        ...(written.length > 0 ? ['会话已写入磁盘；App 列表可能需要重新进入或重启引擎才会出现'] : []),
         ...(settingResults.some((entry) => entry.action === 'failed') ? ['部分设置未能恢复，见设置明细'] : []),
         ...(settingResults.some((entry) => entry.action === 'restored' && entry.reload === 'engine') ? ['引擎设置需重启引擎生效'] : []),
         ...(settingResults.some((entry) => entry.action === 'restored' && entry.reload === 'app') ? ['界面设置需重启 App 生效'] : []),
@@ -1088,6 +1102,7 @@ async function cmdRestore({ options, positional }) {
       result: {
         restoreId,
         restored: written.length,
+        settingsOnly,
         skipped: skipped.length,
         unselected: unselected.length,
         settings: summary,
@@ -1095,7 +1110,7 @@ async function cmdRestore({ options, positional }) {
         sessions: written.map((item) => ({ newId: item.newId, originalId: item.originalId, events: item.events })),
       },
     })
-    return { ok: true, result: { report, summary, skipped } }
+    return { ok: true, result: { report, summary, skipped, settingsOnly } }
   } catch (error) {
     writeStatus(layout, job.id, { state: 'failed', phase: 'failed', error: error.message })
     throw error
@@ -1206,7 +1221,9 @@ function printHuman(command, result) {
     return
   }
   if (command === 'restore') {
-    console.log(`恢复完成：${value.report.sessions.length} 个会话`)
+    console.log(value.settingsOnly === true
+      ? `设置恢复完成：${value.summary?.restored ?? 0} 项`
+      : `恢复完成：${value.report.sessions.length} 个会话`)
     for (const item of value.report.sessions) console.log(`  ${item.originalId} → ${item.newId}`)
     if (value.unselected?.length) console.log(`  未选中 ${value.unselected.length} 个会话（未写入）`)
     if (value.skipped.length) console.log(`  跳过 ${value.skipped.length} 个会话`)
@@ -1265,7 +1282,7 @@ async function main() {
   list [--rebuild] [--json]
   sync [--json]
   delete <归档名> [--json]
-  restore <归档> [--session <id,...|all>] [--settings default|none|ui,agents] [--allow-engine] [--force] [--json]
+  restore <归档> [--session <id,...|all>] [--settings default|none|ui,agents] [--allow-engine] [--force] [--settings-only] [--json]
   rollback <restoreId> [--json]
   status [jobId] [--json]
   info [--json]`)
