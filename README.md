@@ -1,6 +1,6 @@
 # @song860/dshgo-backup · 备份与恢复
 
-[dsh-go](https://github.com/) 手机 App 的原生插件：备份和恢复**会话**与**主机侧设置**。
+dsh-go 手机 App 的原生插件：备份和恢复**会话**与**主机侧设置**。
 
 特点：
 
@@ -117,19 +117,23 @@ node "/sdcard/Download/DSH-Go/cli/bin/dshgo-backup.mjs" restore <归档名> --se
 - 恢复后副本保留原 `createdAt`，会排在原会话附近，不在列表顶部。
 - **App 会话列表可能不会立刻刷新**：数据已经写盘，重启引擎一定能看到；
   部分版本重进列表即可。报告里不会假装「已经出现」。
+- 工作区路径不存在的会话会跳过（并写进报告），避免恢复出打不开的会话；
+  换到新机器时，先建好与原机同名的工作区目录，再跑一次恢复。
 
 ## 包含 / 不包含
 
 默认导出：全部会话（不含 `_no-cwd`）、`AGENTS.md`、`profiles/<profile>/cordis.patch.yml`、`dsh-go/ui.json`（存在时）。
 
 **永不包含**：`.credentials.yaml`、`sessions/.dsh-go-lifecycle/`、`session.lock`、`package.json`、
-`node_modules`、`skills/`、缓存与搜索索引、附件（默认关）。
+`node_modules`、`skills/`、缓存与搜索索引。附件暂不支持备份。
 
 设置恢复默认只做 `ui.json` / `AGENTS.md`；引擎侧设置（渠道补丁、MCP、工作区列表）需要显式加参数：
 
 ```sh
-node bin/dshgo-backup.mjs restore <归档> --settings default --allow-engine
+node bin/dshgo-backup.mjs restore <归档> --settings ui,agents,profile-patch,mcp,workspace --allow-engine
 ```
+
+`--allow-engine` 只是放行风险较高的项，不会自动选中它们；要恢复哪几项就写哪几个 key。
 
 ## 命令行
 
@@ -146,13 +150,14 @@ node bin/dshgo-backup.mjs rollback <restoreId>
 node bin/dshgo-backup.mjs status [jobId]
 ```
 
-退出码：`0` 成功，`3` 校验/参数失败，`4` 有任务在跑，`5` 空间不足，`6` 部分成功。
+退出码：`0` 成功（部分成功也是 0，看任务状态里的 `partial`），`1` 用法错误，`3` 参数/校验失败，`4` 有任务在跑，`5` 空间不足。
 
 ## 已知限制
 
 - 附件不备份：恢复后历史图片/文件可能不显示。
 - 设置恢复后需要重启引擎（引擎侧）或重启 App（界面）。
-- 凭据不备份：换机后模型渠道要重填 Key。
+- 凭据不备份：换机后模型渠道要重填 Key。但如果 `AGENTS.md` 或设置文件里手写了 Key，
+  备份会原样打包（导出时会给出告警，不会静默）。
 - 跨 DSH 大版本不迁移：会话格式不是 v4 直接拒绝。
 - 共享存储默认路径按平台选（见上表）；如果目标目录不可写，会退化为「只留私有目录 + 告警」，不会静默。
 - 「挑会话」最多列 50 条，更多的用命令行 `--session` 指定。

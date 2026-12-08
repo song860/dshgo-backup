@@ -20,7 +20,7 @@ node test/synthetic.mjs      # 合成环境端到端，不碰真实数据
 node test/panel-smoke.mjs    # 面板壳 + CLI 子进程
 ```
 
-要求 Node 24（用到内置 zstd）和 `tar`。
+要求 Node ≥ 22.15（内置 zstd）和 `tar`；CI 用 Node 24。
 
 ## 2. 改版本号
 
@@ -45,7 +45,7 @@ git push origin main --tags
 ## 5. 检查将要公开的内容
 
 ```sh
-npm pack --dry-run           # 只应看到 package.json / lib / bin / cordis.patch.yml / README / LICENSE
+npm pack --dry-run           # 只应看到 package.json / lib / bin / cordis.patch.yml / README / SECURITY / CHANGELOG / LICENSE
 git status --short           # 必须是干净的
 ```
 

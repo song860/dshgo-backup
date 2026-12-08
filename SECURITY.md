@@ -14,6 +14,9 @@
 - **不重启、不杀进程**：备份/恢复都是 CLI 子进程写文件。
 - **恢复是增量的**：一律分配新会话 id，不覆盖、不删除已有会话，也不复用已删除会话的 id（墓碑）。
 - **不改 profile 登记**：`profiles/*/package.json`、lockfile、`node_modules`、`skills/` 都不由插件修改；装/卸载只走官方 `dsh plugin` 命令。
+- **读 profile 配置但不默认写**：默认导出会读 `profiles/<profile>/cordis.patch.yml`（渠道与预设）；
+  只有显式 `--settings profile-patch --allow-engine` 才会写回。
+- **标题只读投影缓存**：会话标题从 `storages/session_projcache` 只读取用，不修改、不进备份，读不到就退回 id 尾号。
 
 ## 数据与隐私
 
@@ -21,8 +24,8 @@
   同一设备上的其它应用可能读到。介意就用 `--no-mirror`，备份只留在 App 私有目录。
 - 备份里的设置可能包含本机绝对路径（例如 `cordis.patch.yml` 里的模块路径）、`apiKeyEnv` 之类的
   **引用名**；不含 Key 本身。
-- 恢复设置前会做只读审计（JSON/YAML 可解析、绝对路径是否存在、疑似密钥提示），高风险设置必须显式加
-  `--allow-engine`。
+- 恢复设置前会做只读审计（JSON 能解析、引用的绝对路径是否存在、疑似密钥提示），高风险设置必须显式加
+  `--allow-engine`；YAML 不做语法解析，只做文本级提示。
 
 ## 已知的加固点
 
@@ -31,9 +34,10 @@
 | 关注点 | 位置 | 做法 |
 |---|---|---|
 | 归档路径穿越 | `lib/core/paths.mjs` `isSafeArchivePath` | 拒绝绝对路径、`..`、反斜杠、NUL、换行 |
+| 共享存储权限 | `bin/dshgo-backup.mjs` | 启动时 `umask 077`，归档/sidecar 尝试 `chmod 0600`（共享存储可能忽略） |
 | 归档类型 | `lib/core/archive.mjs` | 只接受普通文件/目录，拒绝符号链接、硬链接、设备、FIFO |
-| 包内白名单 | `bin/dshgo-backup.mjs` | 只允许 `manifest.json`、`sessions/`、`settings/`、`attachments/`、`plugins/` |
-| 完整性 | 校验和 | 每个文件、以及整包，恢复前逐项比对 sha256 |
+| 包内白名单 | `bin/dshgo-backup.mjs` | 只允许 `manifest.json`、`sessions/`、`settings/`、`plugins/` |
+| 完整性 | 校验和 | 每个文件逐项比对 sha256；sidecar 存在时还校验整包 sha256（手工删掉 sidecar 会跳过整包校验） |
 | 恢复目标 | `lib/core/paths.mjs` `isInside` | 设置只写 `$DSH_HOME` 内，且拒绝符号链接路径 |
 | 执行归档内容 | — | 从不 `source` / `require` / `eval` 归档里的内容 |
 

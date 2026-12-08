@@ -186,7 +186,14 @@ const repick = registered.panels.backup.actions.pick({}, { value: { index: '0' }
 assert.ok(repick.patch.selectedLabel.startsWith('已选择'))
 const withPicker = registered.panels.backup.view({}, { locale: 'zh-CN' })
 const withPickerActions = withPicker.children.find((node) => node.type === 'actions')
-assert.ok(withPickerActions.items.some((item) => item.action === 'openPicker'), 'multi-session archive must offer 挑会话')
+// the protocol caps one actions row at four entries
+assert.ok(withPickerActions.items.length <= 4, 'actions stay within the protocol limit')
+const pickerEntry = withPicker.children
+  .filter((node) => node.type === 'list')
+  .flatMap((node) => node.items)
+  .find((item) => item.action === 'openPicker')
+assert.ok(pickerEntry, 'multi-session archive must offer 挑会话')
+assert.equal(pickerEntry.title, '挑一个会话恢复')
 
 // Reproduce the reported bug: the sidecar keeps scan order, the picker paints
 // newest-first. Rewrite the sidecar ascending so the two orders are exact mirrors.
@@ -243,6 +250,38 @@ assert.ok(restoreStatus.result.unselected > 0, 'untouched sessions reported as u
 
 const exportSession = registered.handlers['export-session']({ sessionId: id })
 assert.equal(typeof exportSession.toast, 'string')
+
+// a corrupt sidecar timestamp must not take the whole picker down
+const extremeSidecar = JSON.parse(readFileSync(sidecarFile, 'utf8'))
+extremeSidecar.manifest.sessions[0].createdAt = 1e20
+writeFileSync(sidecarFile, JSON.stringify(extremeSidecar, null, 2))
+registered.panels.backup.actions.openPicker()
+const extremeView = registered.panels.backup.view({}, { locale: 'zh-CN' })
+assert.ok(JSON.stringify(extremeView).includes('选择会话'), 'picker survives an out-of-range timestamp')
+registered.panels.backup.actions.closePicker()
+
+// a crashed CLI leaves state=running behind: the panel must repair it instead of
+// claiming a task is still going
+const staleJob = '20991231-235959-export-dead'
+mkdirSync(join(HOME, 'dsh-go-backup', 'jobs', staleJob), { recursive: true })
+writeFileSync(join(HOME, 'dsh-go-backup', 'jobs', staleJob, 'status.json'), JSON.stringify({
+  id: staleJob,
+  kind: 'export',
+  label: '备份会话',
+  state: 'running',
+  phase: 'sessions',
+  progress: 40,
+  startedAt: new Date().toISOString(),
+  updatedAt: new Date().toISOString(),
+  pid: 999999,
+  result: null,
+  error: null,
+}))
+const staleView = JSON.stringify(registered.panels.backup.view({}, { locale: 'zh-CN' }))
+assert.equal(staleView.includes('进行中'), false, 'dead job must not claim to be running')
+assert.ok(staleView.includes('进程已退出'), 'dead job is reported as interrupted')
+const staleStatus = JSON.parse(readFileSync(join(HOME, 'dsh-go-backup', 'jobs', staleJob, 'status.json'), 'utf8'))
+assert.equal(staleStatus.state, 'failed', 'status file repaired on disk too')
 
 rmSync(HOME, { recursive: true, force: true })
 rmSync(process.env.DSHGO_PERSISTENT_DIR, { recursive: true, force: true })

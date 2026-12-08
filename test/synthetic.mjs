@@ -202,6 +202,15 @@ test('restoring twice without --force is refused', () => {
   assert.equal(res.ok, false)
 })
 
+test('a mistyped flag is rejected instead of restoring everything', () => {
+  // --sesion must not be read as "no --session given" (= restore all)
+  const res = cliFail(['restore', archiveName, '--sesion', 'session-alpha'], SRC)
+  assert.ok(res !== null, 'typo must exit non-zero')
+  assert.equal(res.ok, false)
+  assert.equal(res.exitCode, 3)
+  assert.match(res.error, /未知参数/)
+})
+
 test('tampered archive is rejected by verify', () => {
   const path = join(process.env.DSHGO_PERSISTENT_DIR, 'backups', archiveName)
   const buffer = readFileSync(path)
@@ -487,6 +496,76 @@ test('sync from the published CLI copy does not copy onto itself', () => {
   assert.equal(res.ok, true)
   assert.equal(res.result.cli, join(process.env.DSHGO_PERSISTENT_DIR, 'cli'))
   assert.match(readFileSync(join(process.env.DSHGO_PERSISTENT_DIR, 'cli', '恢复说明.txt'), 'utf8'), /dsh plugin --profile web add/)
+})
+
+// --- regressions from the independent review ---
+
+function freshHome(name) {
+  const home = join(ROOT, name)
+  rmSync(home, { recursive: true, force: true })
+  mkdirSync(join(home, 'sessions'), { recursive: true })
+  writeFileSync(join(home, 'AGENTS.md'), '# agents\n')
+  writeSession(home, { id: `session-${name}`, cwd: CWD, events: events(2, name) })
+  return home
+}
+
+test('sync never overwrites a shared archive it cannot verify', () => {
+  const home = freshHome('synchome')
+  const exp = cli(['export', '--settings', 'none'], home)
+  const shared = exp.result.persistentPath
+  assert.ok(shared && existsSync(shared), 'archive mirrored')
+  const name = exp.result.name
+  const privatePath = join(home, 'dsh-go-backup', 'archives', name)
+  cpSync(shared, privatePath)
+  cpSync(shared.replace(/\.tar$/, '.json'), privatePath.replace(/\.tar$/, '.json'))
+  writeFileSync(privatePath, Buffer.concat([readFileSync(privatePath), Buffer.from('junk')]))
+  const indexFile = join(home, 'dsh-go-backup', 'archives', 'index.json')
+  const index = JSON.parse(readFileSync(indexFile, 'utf8'))
+  for (const entry of index.archives) entry.sha256 = null
+  writeFileSync(indexFile, JSON.stringify(index, null, 2))
+  const before = readFileSync(shared)
+  const sync = cli(['sync'], home)
+  assert.deepEqual(readFileSync(shared), before, 'shared copy untouched')
+  assert.ok(sync.result.skipped.some((item) => item.file === name), 'reported as skipped')
+})
+
+test('single-session archives survive an index rebuild', () => {
+  const home = freshHome('rebuildhome')
+  const exp = cli(['export-session', 'session-rebuildhome', '--no-mirror'], home)
+  assert.equal(exp.result.persistentPath, null)
+  rmSync(join(home, 'dsh-go-backup', 'archives', 'index.json'))
+  const list = cli(['list', '--rebuild'], home)
+  assert.ok(list.result.archives.some((item) => item.file.includes('-session.tar')), 'session archive listed after rebuild')
+})
+
+test('single-session manifest counts its file in totals', () => {
+  const home = freshHome('totalshome')
+  const exp = cli(['export-session', 'session-totalshome', '--no-mirror'], home)
+  const sidecar = JSON.parse(readFileSync(exp.result.archive.replace(/\.tar$/, '.json'), 'utf8'))
+  assert.equal(sidecar.manifest.totals.files, 1)
+  assert.ok(sidecar.manifest.totals.bytes > 0)
+})
+
+test('failed settings make the restore partial instead of done', () => {
+  const home = freshHome('sethome')
+  mkdirSync(join(home, 'dsh-go'), { recursive: true })
+  writeFileSync(join(home, 'dsh-go', 'ui.json'), '{ broken')
+  const exp = cli(['export', '--settings', 'ui', '--no-mirror'], home)
+  const rest = cli(['restore', exp.result.name, '--settings', 'ui'], home)
+  assert.equal(rest.result.summary.failed, 1)
+  assert.ok(rest.result.report.warnings.some((warning) => warning.includes('设置')))
+  const status = cli(['status'], home)
+  assert.equal(status.result.status.state, 'partial')
+})
+
+test('rollback lets the same archive be restored again', () => {
+  const home = freshHome('rollhome')
+  const exp = cli(['export', '--no-mirror'], home)
+  const first = cli(['restore', exp.result.name], home)
+  const rb = cli(['rollback', first.result.report.restoreId], home)
+  assert.ok(rb.result.forgotten >= 1)
+  const again = cli(['restore', exp.result.name], home)
+  assert.equal(again.ok, true)
 })
 
 rmSync(ROOT, { recursive: true, force: true })

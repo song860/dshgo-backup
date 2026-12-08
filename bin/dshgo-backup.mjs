@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // dshgo-backup — session and host-settings backup for dsh-go.
 // Runs with plain Node; never imports engine packages, never restarts anything.
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isSafeArchivePath, backupLayout, isoNow, persistentArchivesDir, persistentCliDir, persistentPluginDir, persistentRoot, projectKey, resolveDshHome, sessionDir, timestamp } from '../lib/core/paths.mjs'
@@ -10,7 +10,7 @@ import { createArchive, extractArchive, listEntries, readMember } from '../lib/c
 import { assertManifest, createManifest, finalizeManifest, readManifestFile, sha256File } from '../lib/core/manifest.mjs'
 import { SETTINGS, SETTING_BY_KEY, exportSettings, rollbackSettings, restoreSettings, settingsForRestore } from '../lib/core/settings.mjs'
 import { acquireLock, createJob, ensureLayout, latestStatus, readStatus, releaseLock, runningStatus, writeStatus } from '../lib/core/job.mjs'
-import { addIndexEntry, appendLedger, deleteArchive, findRestore, listReports, loadIndex, loadLedger, mergedArchives, pruneStores, rebuildIndex, sidecarPathFor, writeJson, writeReport, readJson } from '../lib/core/report.mjs'
+import { addIndexEntry, deleteArchive, findRestore, listReports, loadIndex, loadLedger, mergedArchives, pruneStores, rebuildIndex, removeLedgerEntry, sidecarPathFor, upsertLedgerEntry, writeJson, writeReport, readJson } from '../lib/core/report.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const PLUGIN_VERSION = readPluginVersion()
@@ -64,12 +64,20 @@ function dshVersion() {
   return 'unknown'
 }
 
+// Everything here is chat data: keep new files private even on a shared umask.
+try { process.umask(0o077) } catch { /* platforms without umask support */ }
+
 class CliError extends Error {
   constructor(message, code = 1) {
     super(message)
     this.exitCode = code
   }
 }
+
+// Any flag not listed here is a typo, not a new feature: the CLI is a write tool,
+// so silently ignoring `--sesion` would restore every session instead of one.
+const BOOLEAN_OPTIONS = new Set(['json', 'force', 'rebuild', 'allow-engine', 'include-no-cwd', 'allow-orphan', 'no-mirror'])
+const VALUE_OPTIONS = new Set(['dsh-home', 'session', 'settings', 'job', 'out', 'archive', 'keep-full', 'keep-session'])
 
 function parseArgs(argv) {
   const options = {}
@@ -85,10 +93,13 @@ function parseArgs(argv) {
       continue
     }
     const key = arg.slice(2)
-    if (key === 'json' || key === 'yes' || key === 'force' || key === 'rebuild' || key === 'allow-engine' || key === 'include-no-cwd' || key === 'allow-orphan' || key === 'include-attachments' || key === 'no-mirror') {
+    if (BOOLEAN_OPTIONS.has(key)) {
       options[key] = true
       continue
     }
+    // Reject unknown flags: a typo such as --sesion must not silently fall back
+    // to "restore every session".
+    if (!VALUE_OPTIONS.has(key)) throw new CliError(`未知参数：${arg}`, 3)
     const value = argv[i + 1]
     if (value === undefined || value.startsWith('--')) throw new CliError(`${arg} 需要一个值`)
     options[key] = value
@@ -250,11 +261,11 @@ async function cmdExport({ options }) {
   ensureLayout(layout)
   requireNoRunningJob(layout)
   const job = createJob(layout, { kind: 'export', label: '备份会话', id: options.job })
-  acquireLock(layout, job.id)
   const staging = join(layout.tmp, `job-${job.id}`, 'staging')
   const startedAt = Date.now()
   let partPath = null
   try {
+    acquireLock(layout, job.id)
     mkdirSync(join(staging, 'sessions'), { recursive: true })
     writeStatus(layout, job.id, { phase: 'collect', progress: 5 })
 
@@ -313,6 +324,9 @@ async function cmdExport({ options }) {
         ? []
         : String(options.settings).split(',').map((key) => key.trim()).filter(Boolean)
     const settings = exportSettings(dshHome, staging, settingKeys)
+    for (const entry of settings) {
+      for (const warning of entry.warnings ?? []) warnings.push(`${entry.target}：${warning}`)
+    }
     manifest.settings = settings
 
     manifest.files = walkFiles(staging)
@@ -336,6 +350,7 @@ async function cmdExport({ options }) {
     }
     const archiveSha = await sha256File(partPath)
     renameSync(partPath, archivePath)
+    try { chmodSync(archivePath, 0o600) } catch { /* ignore */ }
     const archiveBytes = statSync(archivePath).size
     writeJson(sidecarPathFor(archivePath), {
       format: 'dsh-go-backup',
@@ -373,7 +388,7 @@ async function cmdExport({ options }) {
       }
       pluginBundle = publishPluginBundle(dshHome)
       if (pluginBundle === null) warnings.push('插件包未能发布到共享存储，重装后要手动重建插件')
-      publishPortableCli(pluginBundle)
+      if (publishPortableCli(pluginBundle) === null) warnings.push('命令行副本未能发布到共享存储')
     }
     addIndexEntry(layout, {
       file: name,
@@ -444,6 +459,7 @@ function encodeIdSafe(id) {
 async function cmdExportSession({ options, positional }) {
   const sessionId = positional[0]
   if (!sessionId) throw new CliError('用法：export-session <sessionId>')
+  if (!supported()) throw new CliError('当前 Node 不支持 zstd，无法读写会话', 3)
   const dshHome = resolveDshHome(options['dsh-home'])
   const layout = backupLayout(dshHome)
   ensureLayout(layout)
@@ -454,9 +470,9 @@ async function cmdExportSession({ options, positional }) {
   })
   if (!entry) throw new CliError(`找不到会话：${sessionId}`)
   const job = createJob(layout, { kind: 'export-session', label: '导出对话', id: options.job })
-  acquireLock(layout, job.id)
   const staging = join(layout.tmp, `job-${job.id}`, 'staging')
   try {
+    acquireLock(layout, job.id)
     const buffer = readStable(entry.file)
     const log = decodeLog(buffer, entry.compression)
     const rel = `sessions/${entry.projectKey}/${entry.encodedId}/${logName(entry.compression)}`
@@ -482,13 +498,16 @@ async function cmdExportSession({ options, positional }) {
       parentSession: log.header.parentSession ?? null,
     })
     manifest.settings = []
-    finalizeManifest(manifest)
     manifest.files = [{ path: rel, bytes: buffer.length, sha256: manifest.sessions[0].sha256 }]
+    finalizeManifest(manifest)
     writeFileSync(join(staging, 'manifest.json'), JSON.stringify(manifest, null, 2))
     const name = archiveName(layout, '-session')
     const archivePath = join(layout.archives, name)
-    createArchive(archivePath, staging, ['manifest.json', 'sessions'])
-    const archiveSha = await sha256File(archivePath)
+    const partPath = `${archivePath}.part`
+    createArchive(partPath, staging, ['manifest.json', 'sessions'])
+    const archiveSha = await sha256File(partPath)
+    renameSync(partPath, archivePath)
+    try { chmodSync(archivePath, 0o600) } catch { /* ignore */ }
     writeJson(sidecarPathFor(archivePath), { format: 'dsh-go-backup', formatVersion: 1, sha256: archiveSha, manifest })
     addIndexEntry(layout, {
       file: name,
@@ -509,16 +528,20 @@ async function cmdExportSession({ options, positional }) {
       copyFileSync(sidecarPathFor(archivePath), sidecarPathFor(target))
       exportedTo = target
     }
+    const warnings = log.tornTail ? ['会话尾部不完整，导出的是可读部分'] : []
     let persistentPath = null
     let pluginBundle = null
     if (options['no-mirror'] !== true) {
       persistentPath = await mirrorToPersistent(name, archivePath, archiveSha)
-      if (persistentPath !== null) {
+      if (persistentPath === null) {
+        warnings.push('共享存储不可写，导出只留在私有目录，卸载 App 会丢失')
+      } else {
         rmSync(archivePath, { force: true })
         rmSync(sidecarPathFor(archivePath), { force: true })
       }
       pluginBundle = publishPluginBundle(dshHome)
-      publishPortableCli(pluginBundle)
+      if (pluginBundle === null) warnings.push('插件包未能发布到共享存储，重装后要手动重建插件')
+      if (publishPortableCli(pluginBundle) === null) warnings.push('命令行副本未能发布到共享存储')
     }
     pruneStores(layout, persistentArchivesDir(), retention(options))
     const result = {
@@ -531,9 +554,9 @@ async function cmdExportSession({ options, positional }) {
       tornTail: log.tornTail,
       persistentPath,
       pluginBundle,
-      warnings: log.tornTail ? ['会话尾部不完整，导出的是可读部分'] : [],
+      warnings,
     }
-    writeStatus(layout, job.id, { state: 'done', phase: 'done', progress: 100, result })
+    writeStatus(layout, job.id, { state: warnings.length > 0 ? 'partial' : 'done', phase: 'done', progress: 100, result })
     return { ok: true, result }
   } catch (error) {
     writeStatus(layout, job.id, { state: 'failed', phase: 'failed', error: error.message })
@@ -547,6 +570,7 @@ async function cmdExportSession({ options, positional }) {
 async function cmdVerify({ options, positional }) {
   const target = positional[0] ?? options.archive
   if (!target) throw new CliError('用法：verify <归档>')
+  if (!supported()) throw new CliError('当前 Node 不支持 zstd，无法校验会话', 3)
   const dshHome = resolveDshHome(options['dsh-home'])
   const layout = backupLayout(dshHome)
   ensureLayout(layout)
@@ -595,6 +619,8 @@ function publishPortableCli(pluginDir = null) {
       cpSync(join(source, 'bin'), join(dest, 'bin'), { recursive: true })
       cpSync(join(source, 'lib', 'core'), join(dest, 'lib', 'core'), { recursive: true })
       cpSync(join(source, 'package.json'), join(dest, 'package.json'))
+      const license = join(source, 'LICENSE')
+      if (existsSync(license)) cpSync(license, join(dest, 'LICENSE'))
     }
     writeFileSync(join(dest, '恢复说明.txt'), recoveryNote(pluginDir))
     return dest
@@ -604,7 +630,7 @@ function publishPortableCli(pluginDir = null) {
 }
 
 /** Everything a reinstall needs; test/ and other dev files are deliberately left out. */
-const PLUGIN_BUNDLE_ENTRIES = ['package.json', 'lib', 'bin', 'cordis.patch.yml', 'README.md']
+const PLUGIN_BUNDLE_ENTRIES = ['package.json', 'lib', 'bin', 'cordis.patch.yml', 'README.md', 'LICENSE']
 
 function looksLikePlugin(dir) {
   return existsSync(join(dir, 'package.json'))
@@ -731,21 +757,30 @@ function recoveryNote(pluginDir) {
  * Copy an archive to shared storage so it survives an app uninstall.
  * Returns the mirrored path, or null when the location is unavailable.
  */
-async function mirrorToPersistent(name, archivePath, archiveSha) {
+async function mirrorToPersistent(name, archivePath, expectedSha) {
   const dir = persistentArchivesDir()
+  const target = join(dir, name)
+  const part = `${target}.part`
+  const sidecarPart = `${sidecarPathFor(target)}.part`
   try {
-    mkdirSync(dir, { recursive: true })
-    const target = join(dir, name)
-    copyFileSync(archivePath, target)
-    copyFileSync(sidecarPathFor(archivePath), sidecarPathFor(target))
-    const copied = await sha256File(target)
-    if (copied !== archiveSha) {
-      rmSync(target, { force: true })
-      rmSync(sidecarPathFor(target), { force: true })
-      return null
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    copyFileSync(archivePath, part)
+    const copied = await sha256File(part)
+    if (expectedSha !== null && copied !== expectedSha) throw new Error('复制后哈希不一致')
+    copyFileSync(sidecarPathFor(archivePath), sidecarPart)
+    for (const path of [part, sidecarPart]) {
+      try { chmodSync(path, 0o600) } catch { /* shared storage may ignore modes */ }
     }
+    // The old archive stays intact until the new one is complete and verified.
+    renameSync(part, target)
+    renameSync(sidecarPart, sidecarPathFor(target))
     return target
   } catch {
+    // never leave a half-written copy on shared storage: it would be listed and
+    // could be restored without a sidecar to verify it
+    for (const path of [part, sidecarPart]) {
+      try { rmSync(path, { force: true }) } catch { /* ignore */ }
+    }
     return null
   }
 }
@@ -792,43 +827,77 @@ async function cmdDelete({ options, positional }) {
 
 /** Mirror existing private archives to shared storage and publish the CLI. */
 async function cmdSync({ options }) {
+  if (options['no-mirror'] === true) {
+    throw new CliError('sync 就是把私有备份同步到共享存储，不能和 --no-mirror 一起用', 3)
+  }
   const dshHome = resolveDshHome(options['dsh-home'])
   const layout = backupLayout(dshHome)
   ensureLayout(layout)
   const index = loadIndex(layout)
   const mirrored = []
+  const kept = []
   const skipped = []
+  const warnings = []
+  const pending = []
   for (const entry of index.archives.slice(0, 3)) {
     const source = join(layout.archives, entry.file)
     if (!existsSync(source)) continue
-    const target = join(persistentArchivesDir(), entry.file)
+    let sourceSha
     try {
-      if (existsSync(target) && (await sha256File(target)) === entry.sha256) {
+      sourceSha = await sha256File(source)
+    } catch (error) {
+      skipped.push({ file: entry.file, reason: `读不到私有副本：${error.message}` })
+      continue
+    }
+    if (entry.sha256 != null && sourceSha !== entry.sha256) {
+      // the index records a different hash: this private file is stale or damaged.
+      // Overwriting the shared copy with it would destroy the only good archive.
+      skipped.push({ file: entry.file, reason: '私有副本与索引哈希不一致，已保留共享存储里的版本' })
+      continue
+    }
+    const target = join(persistentArchivesDir(), entry.file)
+    let targetSha = null
+    if (existsSync(target)) {
+      try { targetSha = await sha256File(target) } catch { targetSha = null }
+    }
+    if (targetSha !== null) {
+      if (targetSha === sourceSha) {
         // already on shared storage: drop the redundant private copy
         rmSync(source, { force: true })
         rmSync(sidecarPathFor(source), { force: true })
-        skipped.push(entry.file)
+        kept.push(entry.file)
         continue
       }
-    } catch { /* fall through to re-copy */ }
-    const got = await mirrorToPersistent(entry.file, source, entry.sha256)
-    if (got) {
-      mirrored.push(got)
-      rmSync(source, { force: true })
-      rmSync(sidecarPathFor(source), { force: true })
-    } else {
-      skipped.push(entry.file)
+      if (entry.sha256 == null) {
+        // no hash to arbitrate: never overwrite a copy that is already on shared
+        // storage with one we cannot vouch for
+        skipped.push({ file: entry.file, reason: '索引里没有哈希，无法确认哪份可靠，已保留共享存储里的版本' })
+        continue
+      }
     }
+    pending.push({ file: entry.file, source, sourceSha })
+  }
+  for (const item of pending) {
+    const got = await mirrorToPersistent(item.file, item.source, item.sourceSha)
+    if (got === null) {
+      skipped.push({ file: item.file, reason: '共享存储不可写或复制校验失败' })
+      continue
+    }
+    mirrored.push(got)
+    rmSync(item.source, { force: true })
+    rmSync(sidecarPathFor(item.source), { force: true })
   }
   const pruned = pruneStores(layout, persistentArchivesDir(), retention(options)).removed
   const plugin = publishPluginBundle(dshHome)
+  if (plugin === null) warnings.push('插件包未能发布到共享存储，重装后要手动重建插件')
   const cli = publishPortableCli(plugin)
-  return { ok: true, result: { mirrored, skipped, pruned, cli, plugin, dir: persistentArchivesDir() } }
+  return { ok: true, result: { mirrored, kept, skipped, pruned, cli, plugin, warnings, dir: persistentArchivesDir() } }
 }
 
 async function cmdRestore({ options, positional }) {
   const target = positional[0]
   if (!target) throw new CliError('用法：restore <归档> [--session <id,...|all>] [--settings ui,agents] [--allow-engine] [--force]')
+  if (!supported()) throw new CliError('当前 Node 不支持 zstd，无法读写会话', 3)
   const dshHome = resolveDshHome(options['dsh-home'])
   const layout = backupLayout(dshHome)
   ensureLayout(layout)
@@ -837,10 +906,10 @@ async function cmdRestore({ options, positional }) {
   const archivePath = withPrivateArchive(layout, target)
   const work = join(layout.tmp, `restore-${Date.now().toString(36)}`)
   const job = createJob(layout, { kind: 'restore', label: '恢复备份', id: options.job })
-  acquireLock(layout, job.id)
   const restoreId = job.id
   const rollbackDir = join(layout.rollback, restoreId)
   try {
+    acquireLock(layout, job.id)
     writeStatus(layout, job.id, { phase: 'verify', progress: 5 })
     const verified = await verifyArchive(archivePath, work)
     const manifest = verified.manifest
@@ -944,6 +1013,16 @@ async function cmdRestore({ options, positional }) {
         events: item.log.events.length,
         bytes: buffer.length,
       })
+      // persist as we go: if the process dies here, rollback still knows these ids
+      upsertLedgerEntry(layout, {
+        restoreId,
+        archiveName: manifest.sessions.length > 0 ? (manifest.createdAt ?? '') : '',
+        archiveSha256: verified.sha256,
+        at: new Date().toISOString(),
+        sessions: written,
+        settings: [],
+        rollbackDir,
+      })
       if (item.log.header.agentPreset !== undefined) missingPresets.add(item.log.header.agentPreset)
     }
 
@@ -983,12 +1062,13 @@ async function cmdRestore({ options, positional }) {
       rollbackDir,
       warnings: [
         '会话已写入磁盘；App 列表可能需要重新进入或重启引擎才会出现',
+        ...(settingResults.some((entry) => entry.action === 'failed') ? ['部分设置未能恢复，见设置明细'] : []),
         ...(settingResults.some((entry) => entry.action === 'restored' && entry.reload === 'engine') ? ['引擎设置需重启引擎生效'] : []),
         ...(settingResults.some((entry) => entry.action === 'restored' && entry.reload === 'app') ? ['界面设置需重启 App 生效'] : []),
         '凭据未备份，模型渠道可能需要重新填写 Key',
       ],
     }
-    appendLedger(layout, {
+    upsertLedgerEntry(layout, {
       restoreId,
       archiveName: manifest.sessions.length > 0 ? (manifest.createdAt ?? '') : '',
       archiveSha256: verified.sha256,
@@ -1002,7 +1082,7 @@ async function cmdRestore({ options, positional }) {
 
     const summary = summarizeRestore(settingResults)
     writeStatus(layout, job.id, {
-      state: skipped.length > 0 ? 'partial' : 'done',
+      state: skipped.length > 0 || settingResults.some((entry) => entry.action === 'failed') ? 'partial' : 'done',
       phase: 'done',
       progress: 100,
       result: {
@@ -1060,8 +1140,9 @@ async function cmdRollback({ options, positional }) {
     rmSync(dir, { recursive: true, force: true })
     removed.push(session.newId)
   }
+  const forgotten = removeLedgerEntry(layout, restoreId)
   writeReport(layout, `rollback-${restoreId}.json`, { restoreId, at: isoNow(), settings: settingsResult, removedSessions: removed })
-  return { ok: true, result: { settings: settingsResult, removedSessions: removed } }
+  return { ok: true, result: { settings: settingsResult, removedSessions: removed, forgotten } }
 }
 
 async function cmdStatus({ options, positional }) {
@@ -1129,6 +1210,13 @@ function printHuman(command, result) {
     for (const item of value.report.sessions) console.log(`  ${item.originalId} → ${item.newId}`)
     if (value.unselected?.length) console.log(`  未选中 ${value.unselected.length} 个会话（未写入）`)
     if (value.skipped.length) console.log(`  跳过 ${value.skipped.length} 个会话`)
+    if (value.summary?.restored) console.log(`  设置已恢复 ${value.summary.restored} 项`)
+    if (value.summary?.failed) console.log(`  设置失败 ${value.summary.failed} 项`)
+    if (value.report.settings?.length) {
+      for (const item of value.report.settings.filter((entry) => entry.action === 'failed')) {
+        console.log(`    ${item.key}：${item.reason ?? '未知原因'}`)
+      }
+    }
     for (const warning of value.report.warnings) console.log(`  ⚠ ${warning}`)
     return
   }
