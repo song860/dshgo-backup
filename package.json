@@ -1,0 +1,78 @@
+{
+  "name": "@song860/dshgo-backup",
+  "version": "0.1.10",
+  "description": "dsh-go 原生插件：备份与恢复会话与主机侧设置，备份落在手机共享存储，重装 App 后仍可恢复",
+  "type": "module",
+  "main": "lib/index.js",
+  "bin": {
+    "dshgo-backup": "bin/dshgo-backup.mjs"
+  },
+  "files": [
+    "package.json",
+    "cordis.patch.yml",
+    "lib/",
+    "bin/",
+    "README.md",
+    "SECURITY.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node test/synthetic.mjs && node test/panel-smoke.mjs"
+  },
+  "keywords": [
+    "dsh-go",
+    "dsh",
+    "backup",
+    "restore",
+    "plugin",
+    "session"
+  ],
+  "author": "song860",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/song860/dshgo-backup.git"
+  },
+  "homepage": "https://github.com/song860/dshgo-backup#readme",
+  "bugs": {
+    "url": "https://github.com/song860/dshgo-backup/issues"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.1-rc.2 <0.3.0-0"
+  },
+  "dshGo": {
+    "v": 1,
+    "title": {
+      "zh": "备份与恢复",
+      "en": "Backup"
+    },
+    "icon": "archive",
+    "contributes": {
+      "panels": [
+        {
+          "id": "backup",
+          "title": "备份与恢复",
+          "icon": "archive",
+          "placement": [
+            "features",
+            "session.tab"
+          ]
+        }
+      ],
+      "session.actions": [
+        {
+          "id": "export-session",
+          "label": "导出此对话",
+          "icon": "download"
+        }
+      ]
+    }
+  },
+  "devDependencies": {}
+}

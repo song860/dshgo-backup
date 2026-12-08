@@ -1,0 +1,48 @@
+# dependencies
+node_modules/
+package-lock.json
+
+# runtime data this CLI creates when run inside the repo
+dsh-go-backup/
+archives/
+backups/
+jobs/
+rollback/
+runtime/
+tmp/
+logs/
+dshgo-backup-*.tar
+dshgo-backup-*.json
+
+# local test / debug output
+*.log
+*.tgz
+coverage/
+
+# secrets and local config — never commit
+.env
+.env.*
+*.pem
+*.key
+credentials*
+.credentials.yaml
+mcp-servers.json
+
+# editors / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# archives and session logs are user data, never source
+*.tar
+*.tar.zst
+*.zst
+*.zstd
+*.jsonl
+
+# local tooling state
+.dsh/
+.claude/
+.agents/

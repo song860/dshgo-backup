@@ -1,0 +1,48 @@
+# 安全策略
+
+## 支持范围
+
+只维护最新的 `0.1.x` 版本。旧版本的问题会在最新版修复，不单独发补丁。
+
+## 这个插件能碰到什么
+
+先把边界说清楚，方便判断一个问题算不算安全问题：
+
+- **只读写本地文件**。不做网络请求、没有遥测、没有账号体系。
+- **不碰凭据**：`.credentials.yaml` 永不读取、永不打包。
+- **不碰引擎私有接口**：不调用 `sessionPersistence`、`dshGoDeletion` 等内部模块，只按已知磁盘格式读写。
+- **不重启、不杀进程**：备份/恢复都是 CLI 子进程写文件。
+- **恢复是增量的**：一律分配新会话 id，不覆盖、不删除已有会话，也不复用已删除会话的 id（墓碑）。
+- **不改 profile 登记**：`profiles/*/package.json`、lockfile、`node_modules`、`skills/` 都不由插件修改；装/卸载只走官方 `dsh plugin` 命令。
+
+## 数据与隐私
+
+- 备份**包含聊天记录**，默认写到共享存储（手机上是 `/sdcard/Download/DSH-Go`），**不加密**。
+  同一设备上的其它应用可能读到。介意就用 `--no-mirror`，备份只留在 App 私有目录。
+- 备份里的设置可能包含本机绝对路径（例如 `cordis.patch.yml` 里的模块路径）、`apiKeyEnv` 之类的
+  **引用名**；不含 Key 本身。
+- 恢复设置前会做只读审计（JSON/YAML 可解析、绝对路径是否存在、疑似密钥提示），高风险设置必须显式加
+  `--allow-engine`。
+
+## 已知的加固点
+
+如果你在评估安全性，可以直接看这几处实现：
+
+| 关注点 | 位置 | 做法 |
+|---|---|---|
+| 归档路径穿越 | `lib/core/paths.mjs` `isSafeArchivePath` | 拒绝绝对路径、`..`、反斜杠、NUL、换行 |
+| 归档类型 | `lib/core/archive.mjs` | 只接受普通文件/目录，拒绝符号链接、硬链接、设备、FIFO |
+| 包内白名单 | `bin/dshgo-backup.mjs` | 只允许 `manifest.json`、`sessions/`、`settings/`、`attachments/`、`plugins/` |
+| 完整性 | 校验和 | 每个文件、以及整包，恢复前逐项比对 sha256 |
+| 恢复目标 | `lib/core/paths.mjs` `isInside` | 设置只写 `$DSH_HOME` 内，且拒绝符号链接路径 |
+| 执行归档内容 | — | 从不 `source` / `require` / `eval` 归档里的内容 |
+
+## 报告漏洞
+
+请不要开公开 issue。优先用 GitHub 的 **Private vulnerability reporting / Security advisory**；
+如果不可用，发邮件到 `song860@users.noreply.github.com`，标题带 `[dshgo-backup security]`。
+
+请包含：版本、复现步骤、影响（读/写/执行？）、以及是否涉及真实数据。**不要附真实备份文件或聊天记录**，
+用合成数据复现即可（`test/synthetic.mjs` 就是现成的脚手架）。
+
+我会在确认后 7 天内回复初步结论；修复发布后在 advisory 里说明。

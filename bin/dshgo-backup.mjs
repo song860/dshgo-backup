@@ -1,0 +1,1218 @@
+#!/usr/bin/env node
+// dshgo-backup — session and host-settings backup for dsh-go.
+// Runs with plain Node; never imports engine packages, never restarts anything.
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, join, relative, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { isSafeArchivePath, backupLayout, isoNow, persistentArchivesDir, persistentCliDir, persistentPluginDir, persistentRoot, projectKey, resolveDshHome, sessionDir, timestamp } from '../lib/core/paths.mjs'
+import { decodeLog, detectRootCompression, encodeLog, listSessionFiles, newSessionId, readHeader, supported, logName } from '../lib/core/session.mjs'
+import { createArchive, extractArchive, listEntries, readMember } from '../lib/core/archive.mjs'
+import { assertManifest, createManifest, finalizeManifest, readManifestFile, sha256File } from '../lib/core/manifest.mjs'
+import { SETTINGS, SETTING_BY_KEY, exportSettings, rollbackSettings, restoreSettings, settingsForRestore } from '../lib/core/settings.mjs'
+import { acquireLock, createJob, ensureLayout, latestStatus, readStatus, releaseLock, runningStatus, writeStatus } from '../lib/core/job.mjs'
+import { addIndexEntry, appendLedger, deleteArchive, findRestore, listReports, loadIndex, loadLedger, mergedArchives, pruneStores, rebuildIndex, sidecarPathFor, writeJson, writeReport, readJson } from '../lib/core/report.mjs'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+const PLUGIN_VERSION = readPluginVersion()
+const PLUGIN_NAME = readPluginName() ?? 'dshgo-backup'
+
+function ownPackage() {
+  try {
+    return JSON.parse(readFileSync(join(HERE, '..', 'package.json'), 'utf8'))
+  } catch {
+    return null
+  }
+}
+
+function readPluginVersion() {
+  return ownPackage()?.version ?? '0.1.0'
+}
+
+function readPluginName() {
+  const name = ownPackage()?.name
+  return typeof name === 'string' && name !== '' ? name : null
+}
+
+/**
+ * Best-effort title for a session, read from the engine's projection cache
+ * (a derived cache: read-only, never backed up). Falls back to null so the
+ * caller can show an id instead.
+ */
+function sessionTitle(dshHome, sessionId) {
+  try {
+    const file = join(dshHome, 'storages', 'session_projcache', 'sessions', `${sessionId}.json`)
+    const record = JSON.parse(readFileSync(file, 'utf8'))
+    const title = record?.record?.rows?.title?.val
+    if (typeof title !== 'string') return null
+    const cleaned = title.replace(/\s+/g, ' ').trim()
+    return cleaned === '' ? null : cleaned.slice(0, 40)
+  } catch {
+    return null
+  }
+}
+
+function dshVersion() {
+  const root = process.env.DSH_ROOT ?? '/opt/dsh'
+  for (const candidate of [
+    join(root, 'node_modules', '@deepseek-ai', 'dsh', 'package.json'),
+    join(root, 'package.json'),
+  ]) {
+    try {
+      return JSON.parse(readFileSync(candidate, 'utf8')).version ?? 'unknown'
+    } catch { /* try next */ }
+  }
+  return 'unknown'
+}
+
+class CliError extends Error {
+  constructor(message, code = 1) {
+    super(message)
+    this.exitCode = code
+  }
+}
+
+function parseArgs(argv) {
+  const options = {}
+  const positional = []
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]
+    if (arg === '--') {
+      positional.push(...argv.slice(i + 1))
+      break
+    }
+    if (!arg.startsWith('--')) {
+      positional.push(arg)
+      continue
+    }
+    const key = arg.slice(2)
+    if (key === 'json' || key === 'yes' || key === 'force' || key === 'rebuild' || key === 'allow-engine' || key === 'include-no-cwd' || key === 'allow-orphan' || key === 'include-attachments' || key === 'no-mirror') {
+      options[key] = true
+      continue
+    }
+    const value = argv[i + 1]
+    if (value === undefined || value.startsWith('--')) throw new CliError(`${arg} 需要一个值`)
+    options[key] = value
+    i++
+  }
+  return { options, positional }
+}
+
+function human(bytes) {
+  if (!Number.isFinite(bytes)) return '—'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+  return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`
+}
+
+function fmtTime(iso) {
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return String(iso ?? '')
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+function freeBytes(path) {
+  try {
+    const info = statfsSync(path)
+    return info.bavail * info.bsize
+  } catch {
+    return null
+  }
+}
+
+function readStable(path, attempts = 3) {
+  let lastError
+  for (let i = 0; i < attempts; i++) {
+    const before = statSync(path)
+    const buffer = readFileSync(path)
+    const after = statSync(path)
+    if (buffer.length === after.size && before.size === after.size && before.mtimeMs === after.mtimeMs) {
+      return buffer
+    }
+    lastError = new Error('文件在读取期间发生变化')
+  }
+  throw lastError ?? new Error(`无法稳定读取 ${path}`)
+}
+
+function walkFiles(root, dir = root) {
+  const out = []
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name)
+    if (entry.isDirectory()) {
+      out.push(...walkFiles(root, full))
+      continue
+    }
+    if (!entry.isFile()) continue
+    out.push({ full, rel: relative(root, full).split(sep).join('/') })
+  }
+  return out
+}
+
+function verifyArchiveShape(entries) {
+  const manifests = entries.filter((entry) => entry.name === 'manifest.json')
+  if (manifests.length !== 1) throw new CliError('归档必须且只能包含一个 manifest.json', 3)
+  if (manifests[0].directory) throw new CliError('manifest.json 不能是目录', 3)
+  const roots = new Set(['sessions', 'settings', 'plugins'])
+  for (const entry of entries) {
+    if (entry.name === 'manifest.json') continue
+    const allowed = entry.name.startsWith('sessions/')
+      || entry.name.startsWith('settings/')
+      || entry.name.startsWith('plugins/')
+      || (entry.directory === true && roots.has(entry.name))
+    if (!allowed) throw new CliError(`归档包含白名单外的条目：${entry.name}`, 3)
+    if (!isSafeArchivePath(entry.name)) throw new CliError(`归档包含不安全路径：${entry.name}`, 3)
+  }
+}
+
+async function verifyArchive(archivePath, workDir) {
+  const full = resolve(archivePath)
+  if (!existsSync(full)) throw new CliError(`找不到归档：${full}`, 3)
+  const sidecar = readJson(sidecarPathFor(full), null)
+  const actualSha = await sha256File(full)
+  if (sidecar?.sha256 && sidecar.sha256 !== actualSha) {
+    throw new CliError('归档 sha256 与 sidecar 不一致，文件可能已损坏', 3)
+  }
+  const entries = listEntries(full)
+  verifyArchiveShape(entries)
+  const manifestText = readMember(full, 'manifest.json')
+  let manifest
+  try {
+    manifest = JSON.parse(manifestText)
+  } catch (error) {
+    throw new CliError(`manifest.json 无法解析：${error.message}`, 3)
+  }
+  assertManifest(manifest)
+  const extractionDir = join(workDir, 'extracted')
+  extractArchive(full, extractionDir)
+  const problems = []
+  for (const entry of manifest.files) {
+    const target = join(extractionDir, entry.path)
+    if (!existsSync(target)) {
+      problems.push(`归档缺少文件：${entry.path}`)
+      continue
+    }
+    const stat = statSync(target)
+    if (stat.size !== entry.bytes) problems.push(`大小不符：${entry.path}`)
+    const digest = await sha256File(target)
+    if (digest !== entry.sha256) problems.push(`哈希不符：${entry.path}`)
+  }
+  for (const entry of manifest.sessions) {
+    const file = join(extractionDir, entry.file)
+    if (!existsSync(file)) continue
+    try {
+      const compression = entry.file.endsWith('.zstd') ? 'zstd' : 'none'
+      const header = readHeader(file, compression)
+      if (header.id !== entry.originalId) problems.push(`会话 id 与清单不符：${entry.file}`)
+      const log = decodeLog(readStable(file), compression)
+      if (log.header.id !== header.id) problems.push(`会话头部不一致：${entry.file}`)
+    } catch (error) {
+      problems.push(`会话损坏：${entry.path ?? entry.file}（${error.message}）`)
+    }
+  }
+  if (problems.length > 0) throw new CliError(`归档校验失败：\n${problems.slice(0, 10).join('\n')}`, 3)
+  return { archivePath: full, sha256: actualSha, manifest, extractionDir, workDir }
+}
+
+function retention(options) {
+  const full = Number(options['keep-full'])
+  const session = Number(options['keep-session'])
+  return {
+    keepFull: Number.isInteger(full) && full > 0 ? full : 2,
+    keepSession: Number.isInteger(session) && session > 0 ? session : 5,
+  }
+}
+
+/**
+ * Unique archive name. Must check BOTH stores: with single-copy storage the
+ * private dir is empty between runs, so checking it alone would let a second
+ * export in the same second overwrite the mirrored archive.
+ */
+function archiveName(layout, suffix = '') {
+  const base = `dshgo-backup-${timestamp()}`
+  for (let counter = 0; ; counter++) {
+    const candidate = `${base}${counter === 0 ? '' : `-${counter}`}${suffix}.tar`
+    if (!existsSync(join(layout.archives, candidate)) && !existsSync(join(persistentArchivesDir(), candidate))) {
+      return candidate
+    }
+  }
+}
+
+function requireNoRunningJob(layout) {
+  const running = runningStatus(layout)
+  if (running) throw new CliError(`已有任务在运行：${running.label ?? running.id}`, 4)
+}
+
+async function cmdExport({ options }) {
+  if (!supported()) throw new CliError('当前 Node 不支持 zstd，无法读写会话', 3)
+  const dshHome = resolveDshHome(options['dsh-home'])
+  const layout = backupLayout(dshHome)
+  ensureLayout(layout)
+  requireNoRunningJob(layout)
+  const job = createJob(layout, { kind: 'export', label: '备份会话', id: options.job })
+  acquireLock(layout, job.id)
+  const staging = join(layout.tmp, `job-${job.id}`, 'staging')
+  const startedAt = Date.now()
+  let partPath = null
+  try {
+    mkdirSync(join(staging, 'sessions'), { recursive: true })
+    writeStatus(layout, job.id, { phase: 'collect', progress: 5 })
+
+    const all = listSessionFiles(dshHome)
+    const candidates = all.filter((entry) => options['include-no-cwd'] ? true : entry.projectKey !== '_no-cwd')
+    const manifest = createManifest({
+      dshVersion: dshVersion(),
+      nodeVersion: process.version.replace(/^v/, ''),
+      compression: detectRootCompression(dshHome) ?? 'zstd',
+      createdBy: { plugin: PLUGIN_NAME, version: PLUGIN_VERSION },
+    })
+    const skipped = []
+    const warnings = []
+    let done = 0
+    for (const entry of candidates) {
+      done++
+      writeStatus(layout, job.id, { phase: 'sessions', progress: Math.min(60, 5 + Math.round((done / Math.max(1, candidates.length)) * 55)), detail: `${done}/${candidates.length}` })
+      try {
+        const buffer = readStable(entry.file)
+        const log = decodeLog(buffer, entry.compression)
+        const dirId = entry.encodedId
+        const idFromHeader = log.header.id
+        if (!matchesEncoded(dirId, idFromHeader)) {
+          skipped.push({ id: idFromHeader, reason: '目录名与会话 id 不匹配' })
+          continue
+        }
+        const rel = `sessions/${entry.projectKey}/${dirId}/${logName(entry.compression)}`
+        const target = join(staging, rel)
+        mkdirSync(dirname(target), { recursive: true })
+        writeFileSync(target, buffer, { mode: 0o600 })
+        manifest.sessions.push({
+          originalId: idFromHeader,
+          projectKey: entry.projectKey,
+          cwd: log.header.cwd ?? null,
+          // label material for the picker: the title lives in the projection
+          // cache, the timestamp in the session header
+          createdAt: typeof log.header.createdAt === 'number' ? log.header.createdAt : null,
+          title: sessionTitle(dshHome, idFromHeader),
+          file: rel,
+          bytes: buffer.length,
+          sha256: await sha256File(target),
+          isSeeded: log.header.isSeeded === true,
+          isSubagent: log.header.origin === 'subagent',
+          parentSession: log.header.parentSession ?? null,
+        })
+        if (log.tornTail) warnings.push(`会话 ${idFromHeader} 尾部不完整，已备份可读部分`)
+      } catch (error) {
+        skipped.push({ id: entry.encodedId, reason: error.message })
+      }
+    }
+
+    writeStatus(layout, job.id, { phase: 'settings', progress: 65 })
+    const settingKeys = options.settings === undefined || options.settings === 'default'
+      ? undefined
+      : options.settings === 'none'
+        ? []
+        : String(options.settings).split(',').map((key) => key.trim()).filter(Boolean)
+    const settings = exportSettings(dshHome, staging, settingKeys)
+    manifest.settings = settings
+
+    manifest.files = walkFiles(staging)
+      .filter((item) => item.rel !== 'manifest.json')
+      .map((item) => ({ path: item.rel, bytes: statSync(item.full).size }))
+    for (const entry of manifest.files) {
+      entry.sha256 = await sha256File(join(staging, entry.path))
+    }
+    finalizeManifest(manifest)
+    writeFileSync(join(staging, 'manifest.json'), JSON.stringify(manifest, null, 2))
+
+    writeStatus(layout, job.id, { phase: 'archive', progress: 80 })
+    const dirEntries = ['manifest.json', ...(existsSync(join(staging, 'sessions')) ? ['sessions'] : []), ...(existsSync(join(staging, 'settings')) ? ['settings'] : [])]
+    const name = archiveName(layout)
+    const archivePath = join(layout.archives, name)
+    partPath = `${archivePath}.part`
+    createArchive(partPath, staging, dirEntries)
+    const listed = new Set(listEntries(partPath).map((entry) => entry.name))
+    for (const entry of manifest.files) {
+      if (!listed.has(entry.path)) throw new CliError(`归档缺少已登记文件：${entry.path}`)
+    }
+    const archiveSha = await sha256File(partPath)
+    renameSync(partPath, archivePath)
+    const archiveBytes = statSync(archivePath).size
+    writeJson(sidecarPathFor(archivePath), {
+      format: 'dsh-go-backup',
+      formatVersion: 1,
+      sha256: archiveSha,
+      manifest,
+    })
+    let exportedTo = null
+    if (options.out) {
+      const outDir = resolve(options.out)
+      mkdirSync(outDir, { recursive: true })
+      const free = freeBytes(outDir)
+      if (free !== null && free < archiveBytes * 1.2) throw new CliError('下载目录空间不足', 5)
+      const target = join(outDir, name)
+      copyFileSync(archivePath, target)
+      copyFileSync(sidecarPathFor(archivePath), sidecarPathFor(target))
+      const copiedSha = await sha256File(target)
+      if (copiedSha !== archiveSha) {
+        rmSync(target, { force: true })
+        throw new CliError('复制到下载目录后校验失败，已删除副本', 3)
+      }
+      exportedTo = target
+    }
+
+    let persistentPath = null
+    let pluginBundle = null
+    if (options['no-mirror'] !== true) {
+      persistentPath = await mirrorToPersistent(name, archivePath, archiveSha)
+      if (persistentPath === null) {
+        warnings.push('共享存储不可写，备份只在私有目录，卸载 App 会丢失')
+      } else {
+        // one copy only: the durable one
+        rmSync(archivePath, { force: true })
+        rmSync(sidecarPathFor(archivePath), { force: true })
+      }
+      pluginBundle = publishPluginBundle(dshHome)
+      if (pluginBundle === null) warnings.push('插件包未能发布到共享存储，重装后要手动重建插件')
+      publishPortableCli(pluginBundle)
+    }
+    addIndexEntry(layout, {
+      file: name,
+      bytes: archiveBytes,
+      sha256: archiveSha,
+      createdAt: manifest.createdAt,
+      sessions: manifest.sessions.length,
+      settings: manifest.settings.map((entry) => entry.target),
+      totalBytes: manifest.totals.bytes,
+      location: persistentPath === null ? 'private' : 'persistent',
+    })
+    const pruned = pruneStores(layout, persistentArchivesDir(), retention(options)).removed
+
+    const result = {
+      archive: persistentPath ?? archivePath,
+      name,
+      exportedTo,
+      bytes: archiveBytes,
+      sessions: manifest.sessions.length,
+      settings: manifest.settings.map((entry) => entry.target),
+      skipped,
+      warnings,
+      pruned,
+      persistentPath,
+      pluginBundle,
+      durationMs: Date.now() - startedAt,
+    }
+    writeStatus(layout, job.id, {
+      state: skipped.length > 0 ? 'partial' : 'done',
+      phase: 'done',
+      progress: 100,
+      result,
+    })
+    return { ok: true, result }
+  } catch (error) {
+    writeStatus(layout, job.id, { state: 'failed', phase: 'failed', error: error.message })
+    if (partPath !== null) {
+      try { rmSync(partPath, { force: true }) } catch { /* ignore */ }
+    }
+    throw error
+  } finally {
+    releaseLock(layout, job.id)
+    rmSync(join(layout.tmp, `job-${job.id}`), { recursive: true, force: true })
+  }
+}
+
+function matchesEncoded(encoded, id) {
+  try {
+    return encodeIdSafe(id) === encoded
+  } catch {
+    return false
+  }
+}
+
+function encodeIdSafe(id) {
+  let out = ''
+  for (let i = 0; i < id.length; i++) {
+    const code = id.charCodeAt(i)
+    const ch = String.fromCharCode(code)
+    if (ch !== '~' && /^[A-Za-z0-9._-]$/.test(ch)) out += ch
+    else out += '~' + code.toString(16).toUpperCase().padStart(4, '0')
+  }
+  if (id === '.') return '~002E'
+  if (id === '..') return '~002E~002E'
+  return out
+}
+
+async function cmdExportSession({ options, positional }) {
+  const sessionId = positional[0]
+  if (!sessionId) throw new CliError('用法：export-session <sessionId>')
+  const dshHome = resolveDshHome(options['dsh-home'])
+  const layout = backupLayout(dshHome)
+  ensureLayout(layout)
+  requireNoRunningJob(layout)
+  const all = listSessionFiles(dshHome)
+  const entry = all.find((item) => item.encodedId === encodeIdSafe(sessionId)) ?? all.find((item) => {
+    try { return readHeader(item.file, item.compression).id === sessionId } catch { return false }
+  })
+  if (!entry) throw new CliError(`找不到会话：${sessionId}`)
+  const job = createJob(layout, { kind: 'export-session', label: '导出对话', id: options.job })
+  acquireLock(layout, job.id)
+  const staging = join(layout.tmp, `job-${job.id}`, 'staging')
+  try {
+    const buffer = readStable(entry.file)
+    const log = decodeLog(buffer, entry.compression)
+    const rel = `sessions/${entry.projectKey}/${entry.encodedId}/${logName(entry.compression)}`
+    mkdirSync(dirname(join(staging, rel)), { recursive: true })
+    writeFileSync(join(staging, rel), buffer, { mode: 0o600 })
+    const manifest = createManifest({
+      dshVersion: dshVersion(),
+      nodeVersion: process.version.replace(/^v/, ''),
+      compression: entry.compression,
+      createdBy: { plugin: PLUGIN_NAME, version: PLUGIN_VERSION },
+    })
+    manifest.sessions.push({
+      originalId: log.header.id,
+      projectKey: entry.projectKey,
+      cwd: log.header.cwd ?? null,
+      createdAt: typeof log.header.createdAt === 'number' ? log.header.createdAt : null,
+      title: sessionTitle(dshHome, log.header.id),
+      file: rel,
+      bytes: buffer.length,
+      sha256: await sha256File(join(staging, rel)),
+      isSeeded: log.header.isSeeded === true,
+      isSubagent: log.header.origin === 'subagent',
+      parentSession: log.header.parentSession ?? null,
+    })
+    manifest.settings = []
+    finalizeManifest(manifest)
+    manifest.files = [{ path: rel, bytes: buffer.length, sha256: manifest.sessions[0].sha256 }]
+    writeFileSync(join(staging, 'manifest.json'), JSON.stringify(manifest, null, 2))
+    const name = archiveName(layout, '-session')
+    const archivePath = join(layout.archives, name)
+    createArchive(archivePath, staging, ['manifest.json', 'sessions'])
+    const archiveSha = await sha256File(archivePath)
+    writeJson(sidecarPathFor(archivePath), { format: 'dsh-go-backup', formatVersion: 1, sha256: archiveSha, manifest })
+    addIndexEntry(layout, {
+      file: name,
+      bytes: statSync(archivePath).size,
+      sha256: archiveSha,
+      createdAt: manifest.createdAt,
+      sessions: 1,
+      settings: [],
+      totalBytes: manifest.totals.bytes,
+    })
+    const archiveBytes = statSync(archivePath).size
+    let exportedTo = null
+    if (options.out) {
+      const outDir = resolve(options.out)
+      mkdirSync(outDir, { recursive: true })
+      const target = join(outDir, name)
+      copyFileSync(archivePath, target)
+      copyFileSync(sidecarPathFor(archivePath), sidecarPathFor(target))
+      exportedTo = target
+    }
+    let persistentPath = null
+    let pluginBundle = null
+    if (options['no-mirror'] !== true) {
+      persistentPath = await mirrorToPersistent(name, archivePath, archiveSha)
+      if (persistentPath !== null) {
+        rmSync(archivePath, { force: true })
+        rmSync(sidecarPathFor(archivePath), { force: true })
+      }
+      pluginBundle = publishPluginBundle(dshHome)
+      publishPortableCli(pluginBundle)
+    }
+    pruneStores(layout, persistentArchivesDir(), retention(options))
+    const result = {
+      archive: persistentPath ?? archivePath,
+      exportedTo,
+      name,
+      sessionId: log.header.id,
+      events: log.events.length,
+      bytes: archiveBytes,
+      tornTail: log.tornTail,
+      persistentPath,
+      pluginBundle,
+      warnings: log.tornTail ? ['会话尾部不完整，导出的是可读部分'] : [],
+    }
+    writeStatus(layout, job.id, { state: 'done', phase: 'done', progress: 100, result })
+    return { ok: true, result }
+  } catch (error) {
+    writeStatus(layout, job.id, { state: 'failed', phase: 'failed', error: error.message })
+    throw error
+  } finally {
+    releaseLock(layout, job.id)
+    rmSync(join(layout.tmp, `job-${job.id}`), { recursive: true, force: true })
+  }
+}
+
+async function cmdVerify({ options, positional }) {
+  const target = positional[0] ?? options.archive
+  if (!target) throw new CliError('用法：verify <归档>')
+  const dshHome = resolveDshHome(options['dsh-home'])
+  const layout = backupLayout(dshHome)
+  ensureLayout(layout)
+  const work = join(layout.tmp, `verify-${Date.now().toString(36)}`)
+  try {
+    const result = await verifyArchive(withPrivateArchive(layout, target), work)
+    return {
+      ok: true,
+      result: {
+        archive: result.archivePath,
+        sha256: result.sha256,
+        sessions: result.manifest.sessions.length,
+        settings: result.manifest.settings.map((entry) => entry.target),
+        files: result.manifest.files.length,
+        bytes: result.manifest.totals.bytes,
+        createdAt: result.manifest.createdAt,
+      },
+    }
+  } finally {
+    rmSync(work, { recursive: true, force: true })
+  }
+}
+
+function withPrivateArchive(layout, target) {
+  const resolved = resolve(target)
+  if (existsSync(resolved)) return resolved
+  for (const dir of [layout.archives, persistentArchivesDir()]) {
+    const candidate = join(dir, target)
+    if (existsSync(candidate)) return candidate
+  }
+  throw new CliError(`找不到归档：${target}`, 3)
+}
+
+/**
+ * Publish the CLI itself next to the backups: after an uninstall the private
+ * dir is gone, so the tool must live on shared storage with the archive.
+ */
+function publishPortableCli(pluginDir = null) {
+  try {
+    const source = resolve(HERE, '..')
+    const dest = persistentCliDir()
+    mkdirSync(dest, { recursive: true })
+    // running from the published copy itself: the files are already in place,
+    // only the note needs refreshing
+    if (resolve(dest) !== source) {
+      cpSync(join(source, 'bin'), join(dest, 'bin'), { recursive: true })
+      cpSync(join(source, 'lib', 'core'), join(dest, 'lib', 'core'), { recursive: true })
+      cpSync(join(source, 'package.json'), join(dest, 'package.json'))
+    }
+    writeFileSync(join(dest, '恢复说明.txt'), recoveryNote(pluginDir))
+    return dest
+  } catch {
+    return null
+  }
+}
+
+/** Everything a reinstall needs; test/ and other dev files are deliberately left out. */
+const PLUGIN_BUNDLE_ENTRIES = ['package.json', 'lib', 'bin', 'cordis.patch.yml', 'README.md']
+
+function looksLikePlugin(dir) {
+  return existsSync(join(dir, 'package.json'))
+    && existsSync(join(dir, 'lib', 'index.js'))
+    && existsSync(join(dir, 'cordis.patch.yml'))
+}
+
+/**
+ * Locate the installed plugin directory. The CLI is normally launched from a
+ * runtime/ or cli/ copy that only carries bin/ + lib/core/, so the plugin source
+ * has to be resolved from the profile rather than from the running script.
+ */
+function findPluginSource(dshHome) {
+  const name = readPluginName()
+  const pluginsRoot = join(dshHome, 'dsh-go', 'plugins')
+  for (const candidate of [resolve(HERE, '..'), name === null ? null : join(pluginsRoot, name)]) {
+    if (candidate !== null && looksLikePlugin(candidate)) return candidate
+  }
+  if (!existsSync(pluginsRoot)) return null
+  for (const entry of readdirSync(pluginsRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue
+    const dir = join(pluginsRoot, entry.name)
+    if (!looksLikePlugin(dir)) continue
+    try {
+      if (JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).name === name) return dir
+    } catch { /* unreadable package.json: not our plugin */ }
+  }
+  return null
+}
+
+/**
+ * Publish the plugin package itself to shared storage. The archives already
+ * survive an uninstall, but without this the panel is gone and the only way back
+ * is to rebuild the plugin by hand. Returns the publish dir, or null when the
+ * plugin source cannot be found (in that case an existing copy is left alone).
+ */
+function publishPluginBundle(dshHome) {
+  const source = findPluginSource(dshHome)
+  if (source === null) return null
+  const dest = persistentPluginDir()
+  const parent = dirname(dest)
+  const tag = process.pid.toString(36)
+  const staging = `${dest}.tmp-${tag}`
+  const previous = `${dest}.old-${tag}`
+  try {
+    mkdirSync(parent, { recursive: true })
+    for (const entry of readdirSync(parent, { withFileTypes: true })) {
+      if (entry.name.startsWith('plugin.tmp-') || entry.name.startsWith('plugin.old-')) {
+        rmSync(join(parent, entry.name), { recursive: true, force: true })
+      }
+    }
+    mkdirSync(staging, { recursive: true })
+    for (const name of PLUGIN_BUNDLE_ENTRIES) {
+      const from = join(source, name)
+      if (!existsSync(from)) continue
+      cpSync(from, join(staging, name), { recursive: true })
+    }
+    if (!existsSync(join(staging, 'package.json'))) throw new Error('插件包缺少 package.json')
+    rmSync(join(staging, 'test'), { recursive: true, force: true })
+    try {
+      if (existsSync(dest)) renameSync(dest, previous)
+      renameSync(staging, dest)
+    } catch (error) {
+      if (!existsSync(dest) && existsSync(previous)) renameSync(previous, dest)
+      throw error
+    }
+    rmSync(previous, { recursive: true, force: true })
+    return dest
+  } catch {
+    try { rmSync(staging, { recursive: true, force: true }) } catch { /* ignore */ }
+    return null
+  }
+}
+
+function recoveryNote(pluginDir) {
+  const bundleDir = persistentPluginDir()
+  const cliPath = join(persistentCliDir(), 'bin', 'dshgo-backup.mjs')
+  const pluginStatus = pluginDir === null
+    ? '插件包：本次没能更新（找不到插件源码），这里保留的是上次发布的版本。'
+    : `插件包：${pluginDir}（v${PLUGIN_VERSION}，本次已更新）`
+  return [
+    'DSH-Go 备份恢复说明',
+    '==================',
+    '',
+    `这个目录 ${persistentRoot()} 连同 backups/ 和 plugin/ 都在${persistentRoot().startsWith('/sdcard/') ? '手机共享存储' : '共享存储'}里，`,
+    '卸载重装 App 不会消失。',
+    '',
+    '一、重装后把插件装回去（想用面板就做；只想恢复会话可以跳过）',
+    '------------------------------------------------------------',
+    '  # 1) 把插件包拷回私有目录',
+    '  mkdir -p "$DSH_HOME/dsh-go/plugins"',
+    `  cp -r "${bundleDir}" "$DSH_HOME/dsh-go/plugins/dshgo-backup"`,
+    '',
+    '  # 2) 注册到 web profile（这条官方命令会改 profiles/web/package.json）',
+    '  dsh plugin --profile web add "$DSH_HOME/dsh-go/plugins/dshgo-backup"',
+    '',
+    '  # 3) 重启引擎：App →「引擎」页 → 重启；面板和「导出此对话」才会出现',
+    '',
+    '  $DSH_HOME 默认就是 /root/.dsh；变量没设置时把上面的 $DSH_HOME 换成 /root/.dsh。',
+    '  目录名不要求等于包名；插件包只含运行所需文件（package.json、lib/、bin/、cordis.patch.yml、README.md），不含 test/。',
+    '  装回后不用导入备份：面板直接读这个共享目录，原有备份会立刻出现在列表里。',
+    '',
+    '二、恢复会话（装不装插件都能做）',
+    '--------------------------------',
+    `  node "${cliPath}" list`,
+    `  node "${cliPath}" verify <归档名>`,
+    `  node "${cliPath}" restore <归档名> --settings default`,
+    '',
+    '说明：',
+    '- 恢复会生成新会话 id，不覆盖、不删除任何已有对话。',
+    '- 恢复是写盘操作；如果 App 会话列表没变化，先重进列表，仍看不到再重启引擎。',
+    '- 恢复设置（ui.json / AGENTS.md / 引擎渠道）需要重启 App 或引擎。',
+    '- 凭据不在备份里，模型渠道可能需要重新填写 Key。',
+    '- 私钥/令牌不在备份里。备份含聊天记录，注意共享存储的可见性。',
+    '- 用 --no-mirror 导出时不会写共享存储，这里的 plugin/ 也不会更新。',
+    '',
+    pluginStatus,
+    `生成时间：${new Date().toISOString()}`,
+    '',
+  ].join('\n')
+}
+
+/**
+ * Copy an archive to shared storage so it survives an app uninstall.
+ * Returns the mirrored path, or null when the location is unavailable.
+ */
+async function mirrorToPersistent(name, archivePath, archiveSha) {
+  const dir = persistentArchivesDir()
+  try {
+    mkdirSync(dir, { recursive: true })
+    const target = join(dir, name)
+    copyFileSync(archivePath, target)
+    copyFileSync(sidecarPathFor(archivePath), sidecarPathFor(target))
+    const copied = await sha256File(target)
+    if (copied !== archiveSha) {
+      rmSync(target, { force: true })
+      rmSync(sidecarPathFor(target), { force: true })
+      return null
+    }
+    return target
+  } catch {
+    return null
+  }
+}
+
+async function cmdList({ options }) {
+  const dshHome = resolveDshHome(options['dsh-home'])
+  const layout = backupLayout(dshHome)
+  ensureLayout(layout)
+  if (options.rebuild) rebuildIndex(layout)
+  const archives = mergedArchives(layout, persistentArchivesDir())
+  const ledger = loadLedger(layout)
+  return {
+    ok: true,
+    result: {
+      archives: archives.slice(0, 50),
+      lastRestore: ledger.entries.at(-1) ?? null,
+      paths: { private: layout.archives, persistent: persistentArchivesDir() },
+    },
+  }
+}
+
+function summarizeRestore(results) {
+  return results.reduce((acc, item) => {
+    acc[item.action] = (acc[item.action] ?? 0) + 1
+    return acc
+  }, {})
+}
+
+async function cmdDelete({ options, positional }) {
+  const target = positional[0]
+  if (!target) throw new CliError('用法：delete <归档名>')
+  const dshHome = resolveDshHome(options['dsh-home'])
+  const layout = backupLayout(dshHome)
+  ensureLayout(layout)
+  requireNoRunningJob(layout)
+  const name = String(target).split('/').pop()
+  try {
+    const result = deleteArchive(layout, persistentArchivesDir(), name)
+    return { ok: true, result }
+  } catch (error) {
+    throw new CliError(error.message, 3)
+  }
+}
+
+/** Mirror existing private archives to shared storage and publish the CLI. */
+async function cmdSync({ options }) {
+  const dshHome = resolveDshHome(options['dsh-home'])
+  const layout = backupLayout(dshHome)
+  ensureLayout(layout)
+  const index = loadIndex(layout)
+  const mirrored = []
+  const skipped = []
+  for (const entry of index.archives.slice(0, 3)) {
+    const source = join(layout.archives, entry.file)
+    if (!existsSync(source)) continue
+    const target = join(persistentArchivesDir(), entry.file)
+    try {
+      if (existsSync(target) && (await sha256File(target)) === entry.sha256) {
+        // already on shared storage: drop the redundant private copy
+        rmSync(source, { force: true })
+        rmSync(sidecarPathFor(source), { force: true })
+        skipped.push(entry.file)
+        continue
+      }
+    } catch { /* fall through to re-copy */ }
+    const got = await mirrorToPersistent(entry.file, source, entry.sha256)
+    if (got) {
+      mirrored.push(got)
+      rmSync(source, { force: true })
+      rmSync(sidecarPathFor(source), { force: true })
+    } else {
+      skipped.push(entry.file)
+    }
+  }
+  const pruned = pruneStores(layout, persistentArchivesDir(), retention(options)).removed
+  const plugin = publishPluginBundle(dshHome)
+  const cli = publishPortableCli(plugin)
+  return { ok: true, result: { mirrored, skipped, pruned, cli, plugin, dir: persistentArchivesDir() } }
+}
+
+async function cmdRestore({ options, positional }) {
+  const target = positional[0]
+  if (!target) throw new CliError('用法：restore <归档> [--session <id,...|all>] [--settings ui,agents] [--allow-engine] [--force]')
+  const dshHome = resolveDshHome(options['dsh-home'])
+  const layout = backupLayout(dshHome)
+  ensureLayout(layout)
+  requireNoRunningJob(layout)
+
+  const archivePath = withPrivateArchive(layout, target)
+  const work = join(layout.tmp, `restore-${Date.now().toString(36)}`)
+  const job = createJob(layout, { kind: 'restore', label: '恢复备份', id: options.job })
+  acquireLock(layout, job.id)
+  const restoreId = job.id
+  const rollbackDir = join(layout.rollback, restoreId)
+  try {
+    writeStatus(layout, job.id, { phase: 'verify', progress: 5 })
+    const verified = await verifyArchive(archivePath, work)
+    const manifest = verified.manifest
+
+    writeStatus(layout, job.id, { phase: 'plan', progress: 20 })
+    const targetCompression = detectRootCompression(dshHome)
+    if (targetCompression === null) throw new CliError('目标会话目录同时存在 zstd 与 none 两种文件，配置异常，已拒绝恢复', 3)
+    const sourceCompression = manifest.sessions.find((entry) => entry.file.endsWith('.zstd')) ? 'zstd' : 'none'
+    const compression = targetCompression
+    const free = freeBytes(dshHome)
+    if (free !== null && free < manifest.totals.bytes * 2.2) throw new CliError('剩余空间不足（恢复需要约两倍归档大小）', 5)
+
+    // --session picks a subset of the archive: restore stays additive, so this is
+    // only about not writing sessions the user does not want right now.
+    const sessionFilter = options.session === undefined || options.session === 'all'
+      ? null
+      : new Set(String(options.session).split(',').map((id) => id.trim()).filter(Boolean))
+    if (sessionFilter !== null) {
+      if (sessionFilter.size === 0) throw new CliError('--session 需要会话 id，或 all', 3)
+      const known = new Set(manifest.sessions.map((entry) => entry.originalId))
+      const unknown = [...sessionFilter].filter((id) => !known.has(id))
+      if (unknown.length > 0) {
+        throw new CliError(`归档里没有这些会话：${unknown.slice(0, 3).join('、')}${unknown.length > 3 ? ' 等' : ''}`, 3)
+      }
+    }
+
+    const ledger = loadLedger(layout)
+    const already = new Set(ledger.entries
+      .filter((entry) => entry.archiveSha256 === verified.sha256)
+      .flatMap((entry) => entry.sessions.map((item) => item.originalId)))
+    const sessionPlan = []
+    const skipped = []
+    const unselected = []
+    const idMap = new Map()
+    for (const entry of manifest.sessions) {
+      if (sessionFilter !== null && !sessionFilter.has(entry.originalId)) {
+        // a deliberate subset is not a failure: keep it out of `skipped` so the
+        // job can still finish as "done" instead of "partial"
+        unselected.push(entry.originalId)
+        continue
+      }
+      if (already.has(entry.originalId) && !options.force) {
+        skipped.push({ id: entry.originalId, reason: '此前已恢复过（可加 --force 再恢复一份）' })
+        continue
+      }
+      sessionPlan.push(entry)
+      idMap.set(entry.originalId, newSessionId())
+    }
+    const missingPresets = new Set()
+    const ready = []
+    for (const entry of sessionPlan) {
+      const file = join(verified.extractionDir, entry.file)
+      let log
+      try {
+        log = decodeLog(readStable(file), entry.file.endsWith('.zstd') ? 'zstd' : 'none')
+      } catch (error) {
+        skipped.push({ id: entry.originalId, reason: `无法解码：${error.message}` })
+        continue
+      }
+      const cwd = log.header.cwd
+      if (cwd !== undefined && !existsSync(cwd)) {
+        skipped.push({ id: entry.originalId, reason: `工作区不存在：${cwd}` })
+        continue
+      }
+      if (log.header.parentSession !== undefined) {
+        if (idMap.has(log.header.parentSession)) {
+          log.header.parentSession = idMap.get(log.header.parentSession)
+        } else if (!options['allow-orphan']) {
+          skipped.push({ id: entry.originalId, reason: '父会话不在本次恢复范围内' })
+          continue
+        }
+      }
+      const newId = idMap.get(entry.originalId)
+      log.header.id = newId
+      if (log.tornTail) log.tornTail = true
+      ready.push({ entry, log, newId, cwd, compression, parentMapped: log.header.parentSession })
+    }
+    if (ready.length === 0) throw new CliError('没有可恢复的会话（工作区缺失或已恢复过）', 3)
+
+    writeStatus(layout, job.id, { phase: 'apply', progress: 45 })
+    const written = []
+    for (const item of ready) {
+      const dir = sessionDir(join(dshHome, 'sessions'), item.cwd === undefined ? undefined : item.cwd, item.newId)
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      const sameEncoding = item.compression === item.log.compression
+      const buffer = encodeLog({
+        header: item.log.header,
+        events: item.log.events,
+        eventFrames: sameEncoding && item.compression === 'zstd' ? item.log.frames : undefined,
+        compression: item.compression,
+      })
+      const file = join(dir, logName(item.compression))
+      const tmp = `${file}.tmp`
+      writeFileSync(tmp, buffer, { mode: 0o600 })
+      renameSync(tmp, file)
+      written.push({
+        originalId: item.entry.originalId,
+        newId: item.newId,
+        projectKey: item.cwd === undefined ? '_no-cwd' : projectKey(item.cwd),
+        file: relative(dshHome, file),
+        events: item.log.events.length,
+        bytes: buffer.length,
+      })
+      if (item.log.header.agentPreset !== undefined) missingPresets.add(item.log.header.agentPreset)
+    }
+
+    let settingResults = []
+    if (options.settings && options.settings !== 'none') {
+      const keys = options.settings === 'default'
+        ? undefined
+        : String(options.settings).split(',').map((key) => key.trim()).filter(Boolean)
+      const selected = settingsForRestore(keys)
+      settingResults = restoreSettings({
+        dshHome,
+        extractedDir: verified.extractionDir,
+        settings: selected.map((entry) => ({ key: entry.key, target: entry.path })),
+        rollbackDir,
+        allowEngine: options['allow-engine'] === true,
+      })
+    } else if (manifest.settings.length > 0) {
+      settingResults = manifest.settings.map((entry) => ({
+        key: entry.key ?? entry.target,
+        target: entry.target,
+        action: 'skipped',
+        reason: '本次未选择恢复设置',
+        reload: entry.reload,
+      }))
+    }
+
+    const report = {
+      restoreId,
+      archive: verified.archivePath,
+      archiveSha256: verified.sha256,
+      createdAt: isoNow(),
+      sessions: written,
+      skipped,
+      unselected,
+      settings: settingResults,
+      compression: { source: sourceCompression, target: compression, remapped: sourceCompression !== compression },
+      rollbackDir,
+      warnings: [
+        '会话已写入磁盘；App 列表可能需要重新进入或重启引擎才会出现',
+        ...(settingResults.some((entry) => entry.action === 'restored' && entry.reload === 'engine') ? ['引擎设置需重启引擎生效'] : []),
+        ...(settingResults.some((entry) => entry.action === 'restored' && entry.reload === 'app') ? ['界面设置需重启 App 生效'] : []),
+        '凭据未备份，模型渠道可能需要重新填写 Key',
+      ],
+    }
+    appendLedger(layout, {
+      restoreId,
+      archiveName: manifest.sessions.length > 0 ? (manifest.createdAt ?? '') : '',
+      archiveSha256: verified.sha256,
+      at: report.createdAt,
+      sessions: written,
+      settings: settingResults.filter((entry) => entry.action === 'restored'),
+      rollbackDir,
+    })
+    writeReport(layout, `restore-${restoreId}.json`, report)
+    pruneRollback(layout, 3)
+
+    const summary = summarizeRestore(settingResults)
+    writeStatus(layout, job.id, {
+      state: skipped.length > 0 ? 'partial' : 'done',
+      phase: 'done',
+      progress: 100,
+      result: {
+        restoreId,
+        restored: written.length,
+        skipped: skipped.length,
+        unselected: unselected.length,
+        settings: summary,
+        needRestart: report.warnings,
+        sessions: written.map((item) => ({ newId: item.newId, originalId: item.originalId, events: item.events })),
+      },
+    })
+    return { ok: true, result: { report, summary, skipped } }
+  } catch (error) {
+    writeStatus(layout, job.id, { state: 'failed', phase: 'failed', error: error.message })
+    throw error
+  } finally {
+    releaseLock(layout, job.id)
+    rmSync(work, { recursive: true, force: true })
+  }
+}
+
+function pruneRollback(layout, keep = 3) {
+  let names = []
+  try {
+    names = readdirSync(layout.rollback, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort()
+  } catch { return }
+  for (const name of names.slice(0, Math.max(0, names.length - keep))) {
+    rmSync(join(layout.rollback, name), { recursive: true, force: true })
+  }
+}
+
+async function cmdRollback({ options, positional }) {
+  const restoreId = positional[0]
+  if (!restoreId) throw new CliError('用法：rollback <restoreId>')
+  const dshHome = resolveDshHome(options['dsh-home'])
+  const layout = backupLayout(dshHome)
+  const entry = findRestore(layout, restoreId)
+  if (!entry) throw new CliError(`找不到恢复记录：${restoreId}`)
+  const settingsResult = rollbackSettings(dshHome, entry.rollbackDir)
+  const removed = []
+  for (const session of entry.sessions) {
+    const dir = join(dshHome, 'sessions', session.projectKey, encodeIdSafe(session.newId))
+    if (!existsSync(dir)) continue
+    const logFile = ['session.v4.jsonl.zstd', 'session.v4.jsonl']
+      .map((name) => join(dir, name))
+      .find((path) => existsSync(path))
+    if (!logFile) continue
+    try {
+      const header = readHeader(logFile, logFile.endsWith('.zstd') ? 'zstd' : 'none')
+      if (header.id !== session.newId) continue
+    } catch {
+      continue
+    }
+    rmSync(dir, { recursive: true, force: true })
+    removed.push(session.newId)
+  }
+  writeReport(layout, `rollback-${restoreId}.json`, { restoreId, at: isoNow(), settings: settingsResult, removedSessions: removed })
+  return { ok: true, result: { settings: settingsResult, removedSessions: removed } }
+}
+
+async function cmdStatus({ options, positional }) {
+  const dshHome = resolveDshHome(options['dsh-home'])
+  const layout = backupLayout(dshHome)
+  const status = positional[0] ? readStatus(layout, positional[0]) : latestStatus(layout)
+  return { ok: true, result: { status, reports: listReports(layout, 5) } }
+}
+
+async function cmdInfo({ options }) {
+  const dshHome = resolveDshHome(options['dsh-home'])
+  const layout = backupLayout(dshHome)
+  ensureLayout(layout)
+  const sessions = listSessionFiles(dshHome)
+  const index = loadIndex(layout)
+  return {
+    ok: true,
+    result: {
+      dshHome,
+      dshVersion: dshVersion(),
+      node: process.version,
+      zstd: supported(),
+      sessions: sessions.length,
+      sessionBytes: sessions.reduce((sum, entry) => sum + entry.bytes, 0),
+      compression: detectRootCompression(dshHome),
+      archives: index.archives.length,
+      settingsExport: SETTINGS.filter((entry) => entry.defaultExport).map((entry) => entry.key),
+      settingsRestore: SETTINGS.filter((entry) => entry.defaultRestore).map((entry) => entry.key),
+      pluginBundle: existsSync(persistentPluginDir()) ? persistentPluginDir() : null,
+      paths: layout,
+    },
+  }
+}
+
+function printHuman(command, result) {
+  if (!result.ok) return
+  const value = result.result
+  if (command === 'export' || command === 'export-session') {
+    console.log(`备份完成：${value.name}`)
+    console.log(`  大小：${human(value.bytes)}  会话：${value.sessions ?? 1}`)
+    if (value.settings?.length) console.log(`  设置：${value.settings.join('、')}`)
+    else console.log('  设置：未包含')
+    if (value.persistentPath) console.log(`  已同步到：${value.persistentPath}`)
+    if (value.pluginBundle) console.log(`  插件包：${value.pluginBundle}`)
+    if (value.exportedTo && value.exportedTo !== value.persistentPath) console.log(`  已复制到：${value.exportedTo}`)
+    if (value.skipped?.length) console.log(`  跳过：${value.skipped.length} 项`)
+    for (const warning of value.warnings ?? []) console.log(`  ⚠ ${warning}`)
+    return
+  }
+  if (command === 'verify') {
+    console.log(`校验通过：${value.archive}`)
+    console.log(`  会话 ${value.sessions} 个，设置 ${value.settings.length} 项，文件 ${value.files} 个`)
+    console.log(`  创建于 ${fmtTime(value.createdAt)}`)
+    return
+  }
+  if (command === 'list') {
+    if (value.archives.length === 0) console.log('没有备份')
+    for (const entry of value.archives) {
+      console.log(`${entry.file}  ${human(entry.bytes)}  会话 ${entry.sessions ?? '?'}  ${fmtTime(entry.createdAt)}  ${entry.location === 'persistent' ? '手机存储' : '私有目录'}`)
+    }
+    return
+  }
+  if (command === 'restore') {
+    console.log(`恢复完成：${value.report.sessions.length} 个会话`)
+    for (const item of value.report.sessions) console.log(`  ${item.originalId} → ${item.newId}`)
+    if (value.unselected?.length) console.log(`  未选中 ${value.unselected.length} 个会话（未写入）`)
+    if (value.skipped.length) console.log(`  跳过 ${value.skipped.length} 个会话`)
+    for (const warning of value.report.warnings) console.log(`  ⚠ ${warning}`)
+    return
+  }
+  if (command === 'rollback') {
+    console.log(`回滚完成：删除 ${value.removedSessions.length} 个恢复出的会话，还原设置 ${value.settings.length} 项`)
+    return
+  }
+  if (command === 'delete') {
+    console.log(`已删除：${value.name}`)
+    for (const path of value.removed) console.log(`  ${path}`)
+    return
+  }
+  if (command === 'sync') {
+    console.log(`已同步 ${value.mirrored.length} 份到 ${value.dir}`)
+    if (value.cli) console.log(`命令行副本：${value.cli}`)
+    if (value.plugin) console.log(`插件包副本：${value.plugin}`)
+    return
+  }
+  if (command === 'info') {
+    console.log(`DSH_HOME: ${value.dshHome}`)
+    console.log(`DSH ${value.dshVersion} / Node ${value.node} / zstd ${value.zstd ? '可用' : '不可用'}`)
+    console.log(`会话 ${value.sessions} 个，${human(value.sessionBytes)}，编码 ${value.compression}`)
+    console.log(`私有备份目录：${value.paths.archives}`)
+    return
+  }
+  if (command === 'status') {
+    const status = value.status
+    if (!status) { console.log('没有任务'); return }
+    console.log(`${status.kind} ${status.state} ${status.phase} ${status.progress ?? 0}%`)
+    if (status.result) console.log(JSON.stringify(status.result, null, 2))
+    return
+  }
+  console.log(JSON.stringify(value, null, 2))
+}
+
+async function main() {
+  const argv = process.argv.slice(2)
+  const { options, positional } = parseArgs(argv)
+  const command = positional.shift()
+  if (!command || command === 'help' || command === '--help') {
+    console.log(`dshgo-backup ${PLUGIN_VERSION}
+用法：
+  export [--settings default|none|ui,agents] [--out <目录>] [--include-no-cwd] [--json]
+  export-session <sessionId> [--out <目录>] [--json]
+  verify <归档> [--json]
+  list [--rebuild] [--json]
+  sync [--json]
+  delete <归档名> [--json]
+  restore <归档> [--session <id,...|all>] [--settings default|none|ui,agents] [--allow-engine] [--force] [--json]
+  rollback <restoreId> [--json]
+  status [jobId] [--json]
+  info [--json]`)
+    return
+  }
+  if (options.job !== undefined && !/^[A-Za-z0-9._-]{1,80}$/.test(String(options.job))) {
+    throw new CliError('任务 id 非法')
+  }
+  const handlers = {
+    export: cmdExport,
+    'export-session': cmdExportSession,
+    verify: cmdVerify,
+    list: cmdList,
+    sync: cmdSync,
+    delete: cmdDelete,
+    restore: cmdRestore,
+    rollback: cmdRollback,
+    status: cmdStatus,
+    info: cmdInfo,
+  }
+  const handler = handlers[command]
+  if (!handler) throw new CliError(`未知命令：${command}`)
+  const result = await handler({ options, positional })
+  if (options.json) console.log(JSON.stringify(result, null, 2))
+  else printHuman(command, result)
+}
+
+main().then(() => {
+  process.exitCode = 0
+}).catch((error) => {
+  const code = error instanceof CliError ? error.exitCode : 3
+  if (process.argv.includes('--json')) {
+    console.log(JSON.stringify({ ok: false, error: error.message, exitCode: code }, null, 2))
+  } else {
+    console.error(`错误：${error.message}`)
+  }
+  process.exitCode = code
+})

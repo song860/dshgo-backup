@@ -1,0 +1,188 @@
+# @song860/dshgo-backup · 备份与恢复
+
+[dsh-go](https://github.com/) 手机 App 的原生插件：备份和恢复**会话**与**主机侧设置**。
+
+特点：
+
+- 备份默认落在手机共享存储，**卸载重装 App 不丢**；插件本体也会一起发布，重装后能装回来。
+- 恢复一律生成**新会话 id**，不覆盖、不删除任何已有对话。
+- 核心逻辑是一个独立 CLI，不依赖引擎私有接口，不重启任何进程；**不装插件也能用**。
+
+## 安装
+
+从本地目录装（推荐先用这个验证）：
+
+```sh
+git clone https://github.com/song860/dshgo-backup.git
+cd dshgo-backup
+dsh plugin --profile web add "$PWD"
+```
+
+装完在 App「引擎」页重启一次引擎，面板才会出现。
+
+卸载：
+
+```sh
+dsh plugin --profile web remove @song860/dshgo-backup
+```
+
+## 用在哪
+
+- App「全部功能」→「备份与恢复」面板：看备份列表、立即备份、恢复所选备份、删除所选备份。
+  顶部显示备份位置、份数、插件包位置和**当前版本号**。
+- 面板里的「恢复说明」：直接看恢复说明全文，可复制（协议没有「打开文件」能力）。
+- 面板里的「挑会话」：备份里有多个会话时出现，按时间列出标题与大小，只恢复其中一条。
+- 对话右侧栏「信息」→「导出此对话」：单会话备份。
+
+## 备份范围
+
+面板的「立即备份」= **全部会话 + 默认设置**（`AGENTS.md`、`profiles/<profile>/cordis.patch.yml`、`dsh-go/ui.json` 存在时），
+不含附件、插件源码、凭据。面板上会直接显示这次会带几项设置、多大。
+
+只想要会话、不把设置写进共享存储：
+
+```sh
+node bin/dshgo-backup.mjs export --settings none
+```
+
+`<profile>` 取 `$DSH_PROFILE`，默认 `web`。
+
+## 备份在哪
+
+一次导出会写三处（前两处是数据，第三处让重装后还能把面板装回来）：
+
+| 位置 | 用途 | 卸载重装 App 后 |
+|---|---|---|
+| `$DSH_HOME/dsh-go-backup/archives/` | 私有工作区，快、原子写 | **会消失** |
+| `<共享存储>/backups/` | 归档本体 | **保留** |
+| `<共享存储>/plugin/` | 插件包副本 | **保留** |
+
+共享存储默认按平台决定，可用 `DSHGO_PERSISTENT_DIR` 覆盖：
+
+| 平台 | 默认位置 |
+|---|---|
+| Android（本 App） | `/sdcard/Download/DSH-Go` |
+| macOS | `~/Downloads/DSH-Go` |
+| Linux | `~/Downloads/DSH-Go`（没有该目录则 `~/DSH-Go`） |
+
+目录结构：
+
+```
+<共享存储>/
+  backups/   dshgo-backup-*.tar + .json
+  cli/       bin/ lib/ package.json 恢复说明.txt
+  plugin/    package.json lib/ bin/ cordis.patch.yml README.md
+```
+
+每次导出（整机 / 单会话 / `sync`）成功后都会重写 `cli/`、`plugin/` 和 `恢复说明.txt`，
+`plugin/` 只含运行需要的文件，**不含 `test/`**。加 `--no-mirror` 时这三样都不更新。
+
+**保留份数**：整机备份最近 2 份、单会话导出最近 5 份；每个归档只存一份（在共享存储）。
+`--keep-full 3` / `--keep-session 10` 可调。
+
+## 重装 App 之后怎么恢复
+
+插件本体只装在 `$DSH_HOME/dsh-go/plugins/` 下，卸载重装就没了；共享存储里留着同样的副本：
+
+```sh
+# 1) 装回插件（只想恢复会话可跳到第 2 段）
+mkdir -p "$DSH_HOME/dsh-go/plugins"
+cp -r "/sdcard/Download/DSH-Go/plugin" "$DSH_HOME/dsh-go/plugins/dshgo-backup"
+dsh plugin --profile web add "$DSH_HOME/dsh-go/plugins/dshgo-backup"
+
+# 2) 重启引擎：App →「引擎」页 → 重启
+```
+
+`$DSH_HOME` 默认是 `/root/.dsh`。目录名不要求等于包名。装回后**不用导入备份**：
+面板直接读共享存储目录，原有备份会立刻出现在列表里。
+
+**只恢复会话**（不装插件也能做，CLI 在共享存储的 `cli/` 里）：
+
+```sh
+node "/sdcard/Download/DSH-Go/cli/bin/dshgo-backup.mjs" list
+node "/sdcard/Download/DSH-Go/cli/bin/dshgo-backup.mjs" restore <归档名> --settings default
+```
+
+## 恢复行为
+
+**只恢复一个会话**，两种做法：
+
+- 面板：选中一个多会话备份 → 点「挑会话」→ 选一条 → 确认。只写回这一条。
+- 命令行：`restore <归档> --session <originalId>`（多个用逗号，`all` 表示全部）。
+  没选中的会话会记进 `unselected`，不算失败；子代理的父会话没被选中时，该子会话默认跳过
+  （`--allow-orphan` 可保留原引用）。
+
+- 恢复一律生成**新会话 id**，不覆盖、不删除任何已有对话。
+- 被引擎删除过的会话 id 有永久墓碑，所以不能原地恢复——这是设计，不是缺陷。
+- 恢复后副本保留原 `createdAt`，会排在原会话附近，不在列表顶部。
+- **App 会话列表可能不会立刻刷新**：数据已经写盘，重启引擎一定能看到；
+  部分版本重进列表即可。报告里不会假装「已经出现」。
+
+## 包含 / 不包含
+
+默认导出：全部会话（不含 `_no-cwd`）、`AGENTS.md`、`profiles/<profile>/cordis.patch.yml`、`dsh-go/ui.json`（存在时）。
+
+**永不包含**：`.credentials.yaml`、`sessions/.dsh-go-lifecycle/`、`session.lock`、`package.json`、
+`node_modules`、`skills/`、缓存与搜索索引、附件（默认关）。
+
+设置恢复默认只做 `ui.json` / `AGENTS.md`；引擎侧设置（渠道补丁、MCP、工作区列表）需要显式加参数：
+
+```sh
+node bin/dshgo-backup.mjs restore <归档> --settings default --allow-engine
+```
+
+## 命令行
+
+```sh
+node bin/dshgo-backup.mjs info
+node bin/dshgo-backup.mjs export [--settings default|none|ui,agents] [--out <目录>]
+node bin/dshgo-backup.mjs export-session <sessionId>
+node bin/dshgo-backup.mjs list [--rebuild]
+node bin/dshgo-backup.mjs sync
+node bin/dshgo-backup.mjs delete <归档名>
+node bin/dshgo-backup.mjs verify <归档>
+node bin/dshgo-backup.mjs restore <归档> [--settings default|none|ui,agents] [--allow-engine] [--force]
+node bin/dshgo-backup.mjs rollback <restoreId>
+node bin/dshgo-backup.mjs status [jobId]
+```
+
+退出码：`0` 成功，`3` 校验/参数失败，`4` 有任务在跑，`5` 空间不足，`6` 部分成功。
+
+## 已知限制
+
+- 附件不备份：恢复后历史图片/文件可能不显示。
+- 设置恢复后需要重启引擎（引擎侧）或重启 App（界面）。
+- 凭据不备份：换机后模型渠道要重填 Key。
+- 跨 DSH 大版本不迁移：会话格式不是 v4 直接拒绝。
+- 共享存储默认路径按平台选（见上表）；如果目标目录不可写，会退化为「只留私有目录 + 告警」，不会静默。
+- 「挑会话」最多列 50 条，更多的用命令行 `--session` 指定。
+- 归档不加密（阶段 2 才考虑）。
+
+## 开发
+
+```sh
+node test/synthetic.mjs      # 合成环境端到端（用临时 DSH_HOME，不碰真实数据）
+node test/panel-smoke.mjs    # 插件壳 + CLI 子进程烟测
+```
+
+需要 Node 24（用到内置 zstd）和 `tar`。
+
+改了 `lib/` 里的代码要重启引擎；只改 `package.json` 清单会自动重读。
+注意 `$DSH_HOME/dsh-go-backup/runtime/<版本>/` 的 CLI 副本只在**缺失**时复制，
+所以改 `lib/` 或 `bin/` 必须同时 bump `package.json` 与 `lib/index.js` 的 `VERSION`。
+
+## 隐私
+
+- 备份**含聊天记录**，写在手机共享存储里，其它应用可能读到；介意就用 `--no-mirror`。
+- 备份**不含**凭据、`.credentials.yaml`、skills、缓存。
+- 归档不加密（阶段 2 才考虑）。
+
+## 相关文档
+
+- [SECURITY.md](./SECURITY.md)：安全边界、数据与隐私、漏洞报告
+- [RELEASING.md](./RELEASING.md)：发布流程与版本号注意事项
+- [CHANGELOG.md](./CHANGELOG.md)：变更记录
+
+## 许可
+
+[MIT](./LICENSE)

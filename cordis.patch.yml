@@ -1,0 +1,4 @@
+# id: any unique id; name: must equal "name" in package.json.
+- insert:
+    - id: song860-dshgo-backup
+      name: '@song860/dshgo-backup'
