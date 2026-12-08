@@ -12,7 +12,27 @@ dsh-go 手机 App 的原生插件：备份和恢复**会话**与**主机侧设�
 
 ## 安装
 
-从本地目录装（推荐先用这个验证）：
+这个插件**没有发布到 npm**，从 [Releases](https://github.com/song860/dshgo-backup/releases) 下载 `.tgz` 即可，不需要 npm 账号。
+
+方式一：App 里点选安装（无需命令行，仅 Android）
+
+1. 在 Releases 页下载 `song860-dshgo-backup-<版本>.tgz` 到手机。
+2. App `设置 › 插件 › 已安装` → 顶部「从本地导入」→ 选这个 `.tgz` → 安装。
+3. 装完在「引擎」页重启一次引擎，面板才会出现。
+
+方式二：命令行装这个 `.tgz`
+
+```sh
+dsh plugin --profile web add ~/Download/song860-dshgo-backup-<版本>.tgz
+```
+
+方式三：直接从 GitHub 装（需要能连 GitHub）
+
+```sh
+dsh plugin --profile web add github:song860/dshgo-backup
+```
+
+方式四：clone 后用目录装
 
 ```sh
 git clone https://github.com/song860/dshgo-backup.git
@@ -20,13 +40,15 @@ cd dshgo-backup
 dsh plugin --profile web add "$PWD"
 ```
 
-装完在 App「引擎」页重启一次引擎，面板才会出现。
+四种方式效果相同，装完都要重启一次引擎。已经装过同名插件时，App 的「从本地导入」会拒绝导入，需要先卸载再导入。
 
 卸载：
 
 ```sh
 dsh plugin --profile web remove @song860/dshgo-backup
 ```
+
+插件市场的入口要求包在 npm registry 上（安装前核对 registry 摘要），所以没有发布 npm 的版本不会出现在市场里。
 
 ## 用在哪
 
