@@ -1,5 +1,7 @@
 # @song860/dshgo-backup · 备份与恢复
 
+[![ci](https://github.com/song860/dshgo-backup/actions/workflows/ci.yml/badge.svg)](https://github.com/song860/dshgo-backup/actions/workflows/ci.yml)
+
 dsh-go 手机 App 的原生插件：备份和恢复**会话**与**主机侧设置**。
 
 特点：
