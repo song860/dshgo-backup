@@ -7,7 +7,8 @@ import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { encodeLog, decodeLog } from '../lib/core/session.mjs'
-import { projectKey, encodeSegment, defaultPersistentRoot, displayPath } from '../lib/core/paths.mjs'
+import { latestStatus } from '../lib/core/job.mjs'
+import { backupLayout, projectKey, encodeSegment, defaultPersistentRoot, displayPath } from '../lib/core/paths.mjs'
 
 const CLI = new URL('../bin/dshgo-backup.mjs', import.meta.url).pathname
 const SOURCE_PLUGIN = fileURLToPath(new URL('..', import.meta.url))
@@ -584,6 +585,17 @@ test('--settings-only restores settings and leaves sessions alone', () => {
   assert.equal(res.result.summary.restored, 1)
   assert.equal(JSON.parse(readFileSync(join(home, 'dsh-go', 'ui.json'), 'utf8')).theme, 'old')
   assert.equal(countSessions(home), before)
+})
+
+test('latestStatus picks by startedAt, not directory name', () => {
+  const layout = backupLayout(join(ROOT, 'joborder'))
+  const older = join(layout.jobs, '20261208-120000-restore-zzzz')
+  const newer = join(layout.jobs, '20261208-120000-restore-aaaa')
+  mkdirSync(older, { recursive: true })
+  mkdirSync(newer, { recursive: true })
+  writeFileSync(join(older, 'status.json'), JSON.stringify({ id: 'older', startedAt: '2026-12-08T04:00:00.000Z', state: 'done' }))
+  writeFileSync(join(newer, 'status.json'), JSON.stringify({ id: 'newer', startedAt: '2026-12-08T04:00:01.000Z', state: 'running' }))
+  assert.equal(latestStatus(layout).id, 'newer')
 })
 
 test('rollback lets the same archive be restored again', () => {

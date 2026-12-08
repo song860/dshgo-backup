@@ -74,13 +74,15 @@ assert.ok(backup.toast.length <= 40)
 const statusFile = () => {
   const jobs = join(HOME, 'dsh-go-backup', 'jobs')
   if (!existsSync(jobs)) return null
-  const names = execFileSync('ls', ['-1', jobs], { encoding: 'utf8' }).split('\n').filter(Boolean).sort()
-  for (const jobName of names.reverse()) {
+  // pick by startedAt, not by directory name: same-second jobs sort randomly
+  let best = null
+  for (const jobName of readdirSync(jobs)) {
     const file = join(jobs, jobName, 'status.json')
     if (!existsSync(file)) continue
-    return JSON.parse(readFileSync(file, 'utf8'))
+    const status = JSON.parse(readFileSync(file, 'utf8'))
+    if (best === null || String(status.startedAt ?? '') > String(best.startedAt ?? '')) best = status
   }
-  return null
+  return best
 }
 
 const deadline = Date.now() + 30000
