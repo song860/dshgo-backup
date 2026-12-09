@@ -51,13 +51,33 @@ git status --short           # 必须是干净的
 
 `files` 是白名单：默认不进包，逐个放行。**不要**用 `.npmignore` 黑名单。
 
-## 6. 发到 npm（可选）
+## 6. 发到 npm
 
 ```sh
-npm publish --access public
+npm publish --registry https://registry.npmjs.org --access public
 ```
 
 包名是 `@song860/dshgo-backup`，scope 包默认私有，`--access public` 必须带。
+本机默认 registry 是 npmmirror（只读镜像），发布必须显式指定官方源，否则会发错地方。
+
+账号开了 2FA，两种方式：
+
+- `npm publish` 时会要 OTP：`--otp <6 位码>`，码 30 秒过期。
+- 用开了 **Bypass 2FA** 的 Granular Access Token（写进临时 `.npmrc`，`600` 权限，用完删除）。
+  这类 token 只能发布，不能 `unpublish`、不能建/删 token、不能改 trusted publishing——
+  npm 2026-07-31 起收紧这些操作，2027 年 1 月还会收回它的直接发布能力。
+
+新包首次发布会先返回 `202 Accepted`，registry 里短暂出现占位版本 `0.0.0-stage`，
+几分钟后正式版本才可查。不要重复发布，先等 3–5 分钟再 `npm view` 核对。
+
+## 6b. 发 GitHub Release
+
+```sh
+npm pack --pack-destination /tmp/rel
+gh release create v<版本> --title "v<版本>" --notes-file /tmp/rel/notes.md /tmp/rel/*.tgz
+```
+
+Release 附件必须是 `npm pack` 打出的 `.tgz`：App 的「从本地导入」只认这个格式，不收 zip。
 
 ## 7. 发到本机（可选，但推荐自测）
 
