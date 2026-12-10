@@ -39,6 +39,9 @@
 - `restore --plugins` 会**安装代码**：只有显式指定才执行，装之前拒绝缺补丁/缺入口的包，
   同名默认跳过，失败回滚 profile 文件。`--allow-engine` 是显式风险接受，会写一条精确版本的豁免记录。
   npm 插件按 `name@version` 交给 `dsh plugin add` 联网安装，**不校验 integrity**（本版本不解析 lockfile）。
+- 面板的「备份范围」视图会先估算大小：只遍历工作区**元数据**（文件名、大小），不读文件内容
+  （`scanSecrets: false`），也不建目录；估算结果不写盘。上次的勾选存在
+  `$DSH_HOME/dsh-go-backup/panel.json`，只有四个 kind 名，不进归档、不共享。
 - 工作区备份是**选择性**的：文件名命中 `.env`、`*.pem`、`*.key`、`id_rsa*`、`*.p12`、`*credential*`、`*token*`
   的文件默认不打包（`.env.example/.sample/.template` 例外），要显式 `--include-sensitive` 才包含；
   内容命中（`sk-`、`Bearer`、`token=`、高熵串）只告警、不排除。工作区里的 `.git/` 默认打包，
@@ -58,6 +61,7 @@
 | 恢复来源 | `bin/dshgo-backup.mjs` `resolveRestoreArchive` | 只读私有目录；共享存储/下载目录里的归档必须先 `import`（`--recover-shared` 自动导入），共享盘的 sidecar 只作提示、不作可信锚点 |
 | 完整性 | 校验和 | 每个文件逐项比对 sha256；sidecar 存在时还校验整包 sha256（手工删掉 sidecar 会跳过整包校验） |
 | 恢复目标 | `lib/core/paths.mjs` `isInside` | 设置只写 `$DSH_HOME` 内，且拒绝符号链接路径 |
+| 面板预览 | `lib/core/workspace.mjs` `planWorkspaceTarget({dryRun: true})` | 面板只算落点、不 `mkdir`、不写盘；真正的目录操作只在 CLI 子进程里 |
 | 工作区恢复目标 | `lib/core/workspace.mjs` `planWorkspaceTarget` / `placeWorkspace` | 原路径不存在才原地恢复；非空目录默认落同级 `-restored-<时间>`；覆盖需 `--workspace-overwrite`，先改名 `.bak` 再写、失败整体还原；先在同级隐藏目录按 sha256 校验再 `rename()`；只恢复 `x` 标记，剥离 setuid/setgid |
 | 工作区回滚 | `lib/core/workspace.mjs` `rollbackWorkspaces` | 恢复出的目录改名成 `.rollback-<时间>` 而不是删除，不销毁用户数据 |
 | 工作区恢复路径（不可信归档） | `lib/core/workspace.mjs` `restorableWorkspaceTarget` | manifest 的 `originalPath` 与 `--workspace-map` / `--workspace-dir` 落点都按导出边界拒绝系统根、`$DSH_HOME` 子目录与共享备份目录；拒绝后不写盘，其余工作区继续 |

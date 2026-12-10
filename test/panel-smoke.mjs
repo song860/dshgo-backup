@@ -14,31 +14,37 @@ process.env.DSH_HOME = HOME
 process.env.DSHGO_PERSISTENT_DIR = join(tmpdir(), `dshgo-persistent-smoke-${process.pid}`)
 mkdirSync(join(HOME, 'sessions'), { recursive: true })
 
+// sessions point at a real workspace: the scope view estimates it, and the
+// workspace restore entry needs a path it can put back
+const WS = join(tmpdir(), `dshgo-panel-ws-${process.pid}`)
+mkdirSync(join(WS, 'src'), { recursive: true })
+writeFileSync(join(WS, 'src', 'index.js'), 'export const x = 1\n')
+
 const id = 'session-panel-test'
 const id2 = 'session-panel-second'
-const dir = join(HOME, 'sessions', projectKey('/tmp'), encodeSegment(id))
+const dir = join(HOME, 'sessions', projectKey(WS), encodeSegment(id))
 mkdirSync(dir, { recursive: true })
 writeFileSync(join(dir, 'session.v4.jsonl.zstd'), encodeLog({
-  header: { type: 'session', version: 4, id, createdAt: 1796000000000, cwd: '/tmp', isSeeded: false, delegationDepth: 0, agentPreset: 'standard' },
+  header: { type: 'session', version: 4, id, createdAt: 1796000000000, cwd: WS, isSeeded: false, delegationDepth: 0, agentPreset: 'standard' },
   events: [JSON.stringify({ type: 'user/message', seq: 1 })],
   compression: 'zstd',
 }))
 writeFileSync(join(HOME, 'AGENTS.md'), '# agents\n')
 
-const dir2 = join(HOME, 'sessions', projectKey('/tmp'), encodeSegment(id2))
+const dir2 = join(HOME, 'sessions', projectKey(WS), encodeSegment(id2))
 mkdirSync(dir2, { recursive: true })
 writeFileSync(join(dir2, 'session.v4.jsonl.zstd'), encodeLog({
-  header: { type: 'session', version: 4, id: id2, createdAt: 1796000000001, cwd: '/tmp', isSeeded: false, delegationDepth: 0, agentPreset: 'standard' },
+  header: { type: 'session', version: 4, id: id2, createdAt: 1796000000001, cwd: WS, isSeeded: false, delegationDepth: 0, agentPreset: 'standard' },
   events: [JSON.stringify({ type: 'user/message', seq: 1 }), JSON.stringify({ type: 'user/message', seq: 2 })],
   compression: 'zstd',
 }))
 
 // a third session, so display order (newest first) differs from sidecar order
 const id3 = 'session-panel-third'
-const dir3 = join(HOME, 'sessions', projectKey('/tmp'), encodeSegment(id3))
+const dir3 = join(HOME, 'sessions', projectKey(WS), encodeSegment(id3))
 mkdirSync(dir3, { recursive: true })
 writeFileSync(join(dir3, 'session.v4.jsonl.zstd'), encodeLog({
-  header: { type: 'session', version: 4, id: id3, createdAt: 1796000000002, cwd: '/tmp', isSeeded: false, delegationDepth: 0, agentPreset: 'standard' },
+  header: { type: 'session', version: 4, id: id3, createdAt: 1796000000002, cwd: WS, isSeeded: false, delegationDepth: 0, agentPreset: 'standard' },
   events: [JSON.stringify({ type: 'user/message', seq: 1 })],
   compression: 'zstd',
 }))
@@ -67,10 +73,6 @@ const data = {}
 registered.panels.backup.data({}, (value) => Object.assign(data, value))
 assert.equal(data.selectedLabel, '未选择备份')
 
-const backup = registered.panels.backup.actions.backupNow()
-assert.equal(typeof backup.toast, 'string')
-assert.ok(backup.toast.length <= 40)
-
 const statusFile = () => {
   const jobs = join(HOME, 'dsh-go-backup', 'jobs')
   if (!existsSync(jobs)) return null
@@ -84,6 +86,43 @@ const statusFile = () => {
   }
   return best
 }
+
+const panelView = () => registered.panels.backup.view({}, { locale: 'zh-CN' })
+const rowsOf = (node) => node.children.filter((child) => child.type === 'list').flatMap((child) => child.items)
+const rangeNode = () => panelView().children.find((node) => node.type === 'options')
+
+// 「立即备份」opens the scope view now; it must not spawn a job by itself
+const backup = registered.panels.backup.actions.backupNow()
+assert.equal(backup.refresh, true, 'backup opens the scope view')
+assert.equal(statusFile(), null, 'opening the scope view starts nothing')
+const rangeJson = JSON.stringify(panelView())
+assert.ok(rangeJson.includes('备份范围'), `scope view rendered: ${rangeJson.slice(0, 160)}`)
+assert.deepEqual(rangeNode().options.map((option) => option.value), ['sessions', 'settings', 'workspace', 'plugins'])
+assert.equal(rangeNode().multi, true, 'scope options are multi-select')
+// first open: the old one-tap scope, never everything (workspaces can be gigabytes)
+assert.deepEqual(rangeNode().selected, ['sessions', 'settings'])
+
+// a malformed event must keep the current selection instead of clearing it
+registered.panels.backup.actions.backupRange({}, { value: 'nonsense' })
+assert.deepEqual(rangeNode().selected, ['sessions', 'settings'], 'bad event keeps the selection')
+// tapping a checkbox sends the whole set, in either shape the app may use
+registered.panels.backup.actions.backupRange({}, { value: { values: ['sessions'] } })
+assert.deepEqual(rangeNode().selected, ['sessions'])
+registered.panels.backup.actions.backupRange({}, { value: { values: [] } })
+assert.deepEqual(rangeNode().selected, [])
+const emptyStart = registered.panels.backup.actions.startBackup()
+assert.match(emptyStart.toast, /至少/) // at least one kind
+assert.equal(statusFile(), null, 'an empty scope starts nothing')
+assert.ok(JSON.stringify(panelView()).includes('备份范围'), 'the empty tap keeps the view open')
+
+// the choice is persisted, so reopening the panel remembers it
+const prefsFile = join(HOME, 'dsh-go-backup', 'panel.json')
+registered.panels.backup.actions.backupRange({}, { value: { values: ['sessions', 'settings'] } })
+assert.deepEqual(JSON.parse(readFileSync(prefsFile, 'utf8')).backupRange, ['sessions', 'settings'])
+
+const startTap = registered.panels.backup.actions.startBackup()
+assert.equal(typeof startTap.toast, 'string')
+assert.equal(startTap.refresh, true)
 
 const deadline = Date.now() + 30000
 let status = null
@@ -116,6 +155,13 @@ assert.ok(archive && existsSync(archive), 'archive exists on shared storage')
 assert.equal(existsSync(join(HOME, 'dsh-go-backup', 'archives', status.result.name)), false, 'private copy removed')
 const pkgVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
 assert.ok(existsSync(join(HOME, 'dsh-go-backup', 'runtime', pkgVersion, 'bin', 'dshgo-backup.mjs')), `runtime copy exists (${pkgVersion})`)
+
+// the picked scope is what the archive carries: no workspace payload here
+const sidecarIn = (name) => JSON.parse(readFileSync(
+  join(process.env.DSHGO_PERSISTENT_DIR, 'backups', String(name).replace(/\.tar$/, '.json')), 'utf8'))
+const firstSidecar = sidecarIn(status.result.name)
+assert.equal(firstSidecar.workspaces.length, 0, 'a scope without workspace packs none')
+assert.ok(firstSidecar.settings.length >= 1, 'settings were part of the scope')
 
 const view2 = registered.panels.backup.view({}, { locale: 'zh-CN' })
 const viewText = JSON.stringify(view2)
@@ -447,8 +493,140 @@ assert.equal(existsSync(join(HOME, 'dsh-go', 'plugins', 'local-second')), false,
 assert.equal(stubCalls().length, callsBeforeFull, 'no dsh call from 全部恢复')
 assert.ok(fullJob.result.needRestart.some((line) => line.includes('插件')), 'the uninstalled payload is warned about')
 
+// --- scope with workspace, and the workspace restore entry (phase I) -------
+registered.panels.backup.actions.backupNow()
+const scopeForWorkspace = registered.panels.backup.actions.backupRange({}, { value: { values: ['sessions', 'workspace'] } })
+assert.equal(scopeForWorkspace.refresh, true)
+assert.ok(JSON.stringify(panelView()).includes('工作区'), 'the scope view counts workspaces')
+const wsStartedAt = new Date().toISOString()
+registered.panels.backup.actions.startBackup()
+const wsExport = await waitForJob('export', wsStartedAt)
+assert.ok(TEMPORAL_OK(wsExport), `workspace export: ${wsExport.state} ${wsExport.error ?? ''}`)
+const wsSidecar = sidecarIn(wsExport.result.name)
+assert.equal(wsSidecar.workspaces.length, 1, 'the workspace went into the archive')
+assert.equal(wsSidecar.workspaces[0].originalPath, WS)
+
+// select by name: same-second exports make an index unreliable
+const pickedWs = registered.panels.backup.actions.pick({}, { value: { file: wsExport.result.name } })
+assert.ok(pickedWs.patch.selectedLabel.startsWith('已选择'))
+const wsRow = rowsOf(panelView()).find((item) => item.action === 'openWorkspaces')
+assert.ok(wsRow, 'an archive with workspaces offers 恢复工作区')
+assert.match(wsRow.subtitle, /1 个/)
+
+// the original path exists with content: the plan writes beside it, never into it
+const openedWs = registered.panels.backup.actions.openWorkspaces()
+assert.equal(openedWs.refresh, true)
+assert.ok(JSON.stringify(panelView()).includes('恢复工作区'), 'workspace view rendered')
+assert.ok(rowsOf(panelView()).some((item) => item.action?.id === 'toggleOverwrite'), 'an occupied target offers the overwrite toggle')
+assert.equal(rowsOf(panelView()).some((item) => item.action?.id === 'toggleInPlace'), false, 'a non-empty target has no in-place toggle')
+assert.equal(rowsOf(panelView()).filter((item) => item.title === WS).length, 1, 'each workspace is listed with its path')
+
+const wsRestoreStart = new Date().toISOString()
+const wsStart = registered.panels.backup.actions.restoreWorkspaces({}, { value: { confirmed: true } })
+assert.equal(typeof wsStart.toast, 'string')
+const wsJob = await waitForJob('restore', wsRestoreStart)
+assert.ok(TEMPORAL_OK(wsJob), `workspace restore: ${wsJob.state} ${wsJob.error ?? ''}`)
+assert.equal(wsJob.result.workspaces.restored, 1)
+assert.equal(wsJob.result.restored, 0, 'a workspace-only restore writes no session')
+assert.match(wsJob.result.workspacePaths[0], /-restored-\d{8}-\d{6}$/)
+assert.ok(existsSync(join(wsJob.result.workspacePaths[0], 'src', 'index.js')), 'the files came back beside the original')
+assert.ok(existsSync(join(WS, 'src', 'index.js')), 'the original directory is untouched')
+
+// a new machine: the original path is gone, so it lands exactly there
+rmSync(WS, { recursive: true, force: true })
+registered.panels.backup.actions.openWorkspaces()
+assert.equal(rowsOf(panelView()).some((item) => item.action?.id === 'toggleOverwrite'), false, 'nothing to overwrite')
+assert.ok(JSON.stringify(panelView()).includes(WS), 'the preview names the original path')
+const freshStart = new Date().toISOString()
+registered.panels.backup.actions.restoreWorkspaces({}, { value: { confirmed: true } })
+const freshJob = await waitForJob('restore', freshStart)
+assert.equal(freshJob.result.workspacePaths[0], WS, 'a missing original path is restored as-is')
+assert.ok(existsSync(join(WS, 'src', 'index.js')))
+
+// an empty leftover directory: the panel offers to fill it in place
+rmSync(WS, { recursive: true, force: true })
+mkdirSync(WS, { recursive: true })
+registered.panels.backup.actions.openWorkspaces()
+const inPlaceRow = rowsOf(panelView()).find((item) => item.action?.id === 'toggleInPlace')
+assert.ok(inPlaceRow, 'an empty target offers in-place restore')
+const toggledInPlace = registered.panels.backup.actions.toggleInPlace()
+assert.equal(toggledInPlace.refresh, true)
+assert.match(rowsOf(panelView()).find((item) => item.action?.id === 'toggleInPlace').subtitle, /已开启/)
+const inPlaceStart = new Date().toISOString()
+registered.panels.backup.actions.restoreWorkspaces({}, { value: { confirmed: true } })
+const inPlaceJob = await waitForJob('restore', inPlaceStart)
+assert.equal(inPlaceJob.result.workspacePaths[0], WS, 'the empty directory is filled in place')
+assert.ok(existsSync(join(WS, 'src', 'index.js')))
+registered.panels.backup.actions.closeWorkspaces()
+
+// 全部恢复 is --all: workspace first, then sessions, then the default settings
+const allStart = new Date().toISOString()
+registered.panels.backup.actions.restoreNow({}, { value: { confirmed: true } })
+const allJob = await waitForJob('restore', allStart)
+assert.equal(allJob.result.workspaces.restored, 1, '全部恢复 restores the workspace')
+assert.ok(allJob.result.restored >= 1, '全部恢复 restores sessions afterwards')
+assert.equal(existsSync(join(HOME, 'dsh-go', 'plugins', 'local-second')), false, '全部恢复 still installs no plugin')
+
+// 25 workspaces would blow the view budget: only 20 rows plus a hint
+const manySidecar = sidecarIn(wsExport.result.name)
+manySidecar.workspaces = Array.from({ length: 25 }, (_, index) => ({
+  key: `w${index + 1}`,
+  originalPath: join(tmpdir(), `dshgo-missing-ws-${process.pid}-${index}`),
+  files: 0,
+  bytes: 0,
+  skipped: [],
+}))
+writeFileSync(join(process.env.DSHGO_PERSISTENT_DIR, 'backups', `${String(wsExport.result.name).replace(/\.tar$/, '')}.json`), JSON.stringify(manySidecar))
+registered.panels.backup.actions.openWorkspaces()
+const budgetJson = JSON.stringify(panelView())
+assert.ok(budgetJson.length < 32768, 'the workspace view stays inside the size budget')
+assert.ok(budgetJson.includes('只列出前 20'), 'the hint points the rest at the CLI')
+assert.equal(rowsOf(panelView()).filter((item) => String(item.title ?? '').includes('dshgo-missing-ws-')).length, 20)
+registered.panels.backup.actions.closeWorkspaces()
+
+// a restarted engine reloads the last scope from disk, in canonical order
+writeFileSync(prefsFile, JSON.stringify({ backupRange: ['plugins', 'workspace'] }))
+const registered2 = { panels: {}, handlers: {} }
+const fresh = await import(`../lib/index.js?restart=${Date.now()}`)
+fresh.apply({
+  inject: (names, fn) => fn({
+    dshGo: {
+      panel: (panelId, def) => { registered2.panels[panelId] = def },
+      on: (handlerId, fn) => { registered2.handlers[handlerId] = fn },
+    },
+  }),
+})
+registered2.panels.backup.actions.backupNow()
+const freshRange = registered2.panels.backup.view({}, { locale: 'zh-CN' }).children.find((node) => node.type === 'options')
+assert.deepEqual(freshRange.selected, ['workspace', 'plugins'], 'the saved scope comes back in canonical order')
+
+// R5: an archive that never reached shared storage must say so, loudly
+const privateOnlyJob = '20991231-235959-export-private'
+mkdirSync(join(HOME, 'dsh-go-backup', 'jobs', privateOnlyJob), { recursive: true })
+writeFileSync(join(HOME, 'dsh-go-backup', 'jobs', privateOnlyJob, 'status.json'), JSON.stringify({
+  id: privateOnlyJob,
+  kind: 'export',
+  label: '备份 2 类',
+  state: 'done',
+  phase: 'done',
+  progress: 100,
+  startedAt: '2099-12-31T23:59:59.000Z',
+  updatedAt: '2099-12-31T23:59:59.000Z',
+  pid: 1,
+  result: { name: `${privateOnlyJob}.tar`, persistentPath: null, warnings: ['共享存储不可写'] },
+  error: null,
+}))
+const privateView = JSON.stringify(panelView())
+assert.ok(privateView.includes('只在私有目录'), 'a private-only archive is called out')
+assert.ok(privateView.includes('卸载 App 会一起丢失'), 'the callout says what is at stake')
+rmSync(join(HOME, 'dsh-go-backup', 'jobs', privateOnlyJob), { recursive: true, force: true })
+
 rmSync(stubDir, { recursive: true, force: true })
 rmSync(pluginSrc, { recursive: true, force: true })
+// restores put siblings next to WS (and 全部恢复 adds one more): drop them all
+for (const name of readdirSync(tmpdir())) {
+  if (name.startsWith(`dshgo-panel-ws-${process.pid}`)) rmSync(join(tmpdir(), name), { recursive: true, force: true })
+}
 rmSync(HOME, { recursive: true, force: true })
 rmSync(process.env.DSHGO_PERSISTENT_DIR, { recursive: true, force: true })
 console.log('panel smoke test passed')

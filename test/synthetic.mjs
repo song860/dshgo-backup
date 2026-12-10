@@ -2023,6 +2023,30 @@ test('an unwritable original parent falls back under DSH_HOME', () => {
   assert.equal(plan.targetPath, join(fallbackRoot, '20261210-000000', 'workspace'))
 })
 
+test('planWorkspaceTarget dryRun decides without touching the disk', () => {
+  const parent = join(ROOT, 'ws-dry-parent')
+  rmSync(parent, { recursive: true, force: true })
+  const original = join(parent, 'deeper', 'proj')
+  const plan = planWorkspaceTarget({ originalPath: original, stamp: '20261210-000000', fallbackRoot: join(ROOT, 'ws-dry-fallback'), dryRun: true })
+  assert.equal(plan.action, 'new')
+  assert.equal(plan.targetPath, original)
+  assert.equal(existsSync(parent), false, 'a preview must not create directories')
+})
+
+test('collectWorkspaceFiles stops at the entry budget and says so', () => {
+  const dir = join(ROOT, 'ws-budget-scan')
+  rmSync(dir, { recursive: true, force: true })
+  mkdirSync(join(dir, 'many'), { recursive: true })
+  for (let index = 0; index < 30; index++) writeFileSync(join(dir, 'many', `f${index}.txt`), 'x')
+  const full = collectWorkspaceFiles(dir, { scanSecrets: false })
+  assert.equal(full.truncated, false)
+  assert.equal(full.files.length, 30)
+  const capped = collectWorkspaceFiles(dir, { scanSecrets: false, maxEntries: 10 })
+  assert.equal(capped.truncated, true, 'a capped walk reports itself as truncated')
+  assert.ok(capped.files.length < 30)
+  assert.ok(capped.files.length >= 1)
+})
+
 test('a nested workspace is skipped unless it is named explicitly', () => {
   const parent = join(ROOT, 'ws-nested')
   rmSync(parent, { recursive: true, force: true })
@@ -2066,6 +2090,64 @@ test('restore --all restores the workspace before the session that needs it', ()
   assert.equal(workspace.targetPath, dir)
   assert.ok(res.result.report.sessions.length > 0, 'the session whose cwd came back is restored')
   assert.equal(existsSync(join(dir, 'src', 'index.js')), true)
+})
+
+test('restore --all also brings the default settings back', () => {
+  const dir = makeWorkspace('ws-all-settings')
+  const home = workspaceHome('ws-all-settings-home', [dir])
+  mkdirSync(join(home, 'dsh-go'), { recursive: true })
+  writeFileSync(join(home, 'dsh-go', 'ui.json'), '{"theme":"backup"}\n')
+  const exp = cli(['export', '--with', 'sessions,settings,workspace', '--no-mirror'], home)
+  assert.ok(exp.result.settings.length >= 2, 'the default settings went into the archive')
+
+  // change everything, then drop the workspace: --all has to put all three back
+  rmSync(dir, { recursive: true, force: true })
+  writeFileSync(join(home, 'dsh-go', 'ui.json'), '{"theme":"changed"}\n')
+  writeFileSync(join(home, 'AGENTS.md'), '# changed\n')
+  const res = cli(['restore', exp.result.name, '--all'], home)
+  assert.equal(res.ok, true)
+  const report = res.result.report
+  assert.equal(report.workspaces[0].action, 'restored', 'the workspace lands first')
+  assert.equal(report.workspaces[0].targetPath, dir)
+  assert.ok(report.sessions.length > 0, 'the session whose cwd came back is restored')
+  const ui = report.settings.find((entry) => entry.key === 'ui')
+  const agents = report.settings.find((entry) => entry.key === 'agents')
+  assert.equal(ui.action, 'restored', 'ui.json came back')
+  assert.equal(agents.action, 'restored', 'AGENTS.md came back')
+  assert.equal(readFileSync(join(home, 'dsh-go', 'ui.json'), 'utf8'), '{"theme":"backup"}\n')
+  assert.equal(readFileSync(join(home, 'AGENTS.md'), 'utf8'), '# agents\n')
+  // the report carries the fields the panel and the docs promise
+  assert.equal(typeof report.compression.source, 'string')
+  assert.equal(report.compression.remapped, false)
+  assert.ok(Array.isArray(report.warnings))
+  assert.ok(report.workspaceSkipped.length === 0)
+  assert.equal(cli(['status'], home).result.status.state, 'done')
+})
+
+test('restore --all is partial when the workspace is left out and sessions cannot land', () => {
+  const dir = makeWorkspace('ws-all-partial')
+  const home = workspaceHome('ws-all-partial-home', [dir])
+  mkdirSync(join(home, 'dsh-go'), { recursive: true })
+  writeFileSync(join(home, 'dsh-go', 'ui.json'), '{"theme":"backup"}\n')
+  const exp = cli(['export', '--with', 'sessions,settings,workspace', '--no-mirror'], home)
+  rmSync(dir, { recursive: true, force: true })
+  writeFileSync(join(home, 'dsh-go', 'ui.json'), '{"theme":"changed"}\n')
+
+  // an explicit flag beats --all: the cwd stays missing, so every session is skipped
+  const res = cli(['restore', exp.result.name, '--all', '--workspace', 'none'], home)
+  assert.equal(res.ok, true, 'settings still land, so the restore is not a hard failure')
+  const report = res.result.report
+  assert.equal(report.workspaces.length, 0)
+  assert.equal(report.sessions.length, 0)
+  assert.equal(report.skipped.length > 0, true, 'the skipped sessions are listed')
+  assert.match(report.skipped[0].reason, /工作区不存在/)
+  assert.ok(report.warnings.some((line) => line.includes('没有可恢复的会话')))
+  assert.equal(report.settings.find((entry) => entry.key === 'ui').action, 'restored')
+  const status = cli(['status'], home).result.status
+  assert.equal(status.state, 'partial')
+  assert.equal(status.result.workspaces.restored, 0)
+  assert.equal(status.result.restored, 0)
+  assert.equal(status.result.workspaces.skipped, 0)
 })
 
 test('unrestorable sessions no longer abort the rest of the restore', () => {
