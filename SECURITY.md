@@ -36,7 +36,7 @@
 | 归档路径穿越 | `lib/core/paths.mjs` `isSafeArchivePath` | 拒绝绝对路径、`..`、反斜杠、NUL、换行 |
 | 共享存储权限 | `bin/dshgo-backup.mjs` | 启动时 `umask 077`，归档/sidecar 尝试 `chmod 0600`（共享存储可能忽略） |
 | 归档类型 | `lib/core/archive.mjs` | 只接受普通文件/目录，拒绝符号链接、硬链接、设备、FIFO |
-| 包内白名单 | `lib/core/manifest.mjs` `ALLOWED_PREFIXES` | 只允许 `manifest.json`、`sessions/`、`settings/`、`plugins/`；导出、manifest 校验、条目校验三处都从这一个常量派生 |
+| 包内白名单 | `lib/core/manifest.mjs` `PREFIXES_BY_VERSION` | 按归档版本取表：v1 只允许 `manifest.json`、`sessions/`、`settings/`、`plugins/`，v2 另加 `workspace/`；读取用包自己的版本，v1 包夹带 `workspace/` 会被拒。导出、manifest 校验、条目校验三处都从这一张表派生 |
 | 归档成员集合 | `lib/core/archive.mjs` `verifyArchiveShape` | 解包前要求 tar 成员与 `manifest.files` 精确一致：未登记的文件、缺失的文件、白名单外的条目都拒绝 |
 | 恢复来源 | `bin/dshgo-backup.mjs` `resolveRestoreArchive` | 只读私有目录；共享存储/下载目录里的归档必须先 `import`（`--recover-shared` 自动导入），共享盘的 sidecar 只作提示、不作可信锚点 |
 | 完整性 | 校验和 | 每个文件逐项比对 sha256；sidecar 存在时还校验整包 sha256（手工删掉 sidecar 会跳过整包校验） |

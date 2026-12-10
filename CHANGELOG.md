@@ -1,5 +1,21 @@
 # 变更记录
 
+## 0.1.18 — 2026-12-10
+
+- 格式：归档升到 **v2**。manifest 新增 `workspaces` / `plugins` 元数据，tar 内可带 `workspace/` 与
+  `plugins/` 载荷；读取同时接受 v1 与 v2，旧备份照常校验和恢复。v1 包按 v1 白名单校验，
+  不能夹带 `workspace/` 成员；旧 CLI 读 v2 包会明确拒绝（需升级）。
+- 格式：`manifest.files` 改为紧凑元组 `[路径, 字节数, sha256, 执行位?]`，manifest 不再缩进；
+  带执行位的文件标 `x`，供恢复时补 `chmod +x`（解包用 `--no-same-permissions`，权限会丢）。
+- 校验：v2 manifest 校验 `workspaces`（key 唯一且为单段安全名、`originalPath` 必填、`files`/`bytes`
+  非负整数）与 `plugins`（`name` 唯一、`safeName` 为单段安全名），并核对
+  `workspace/<key>/…`、`plugins/<safeName>/…` 的文件都能归属到已登记条目——否则恢复会写出没人认领的目录。
+- 上限（按 v2 规模口径）：`MAX_ENTRIES` 10 万 → 40 万，`MAX_MANIFEST_BYTES` 16 MiB → 64 MiB，
+  `MAX_BUFFER` 64 MB → 128 MB。`contains` 新增 `workspaces` / `plugins` 计数（`plugins` 由布尔改为数量）。
+- `verify` 结果新增 `formatVersion`，命令行输出显示「格式 v2」；白名单改为按版本取表
+  （`PREFIXES_BY_VERSION`），导出、manifest 校验、条目校验三处仍从同一张表派生。
+- 本版本仍只导出会话与设置；工作区与插件载荷分别在 0.1.19 / 0.1.22 接入，本次先把格式和校验铺好。
+
 ## 0.1.17 — 2026-12-10
 
 - 加固：归档解包前先做「条目集合 == manifest 登记文件」的精确比对，多出的成员、缺失的成员、

@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { backupLayout, isInside, isoNow, persistentArchivesDir, persistentCliDir, persistentPluginDir, persistentRoot, projectKey, resolveDshHome, sessionDir, timestamp } from '../lib/core/paths.mjs'
 import { decodeLog, detectRootCompression, encodeLog, listSessionFiles, newSessionId, readHeader, supported, logName } from '../lib/core/session.mjs'
 import { archiveRootsFor, createArchive, extractArchive, listEntries, readMember, verifyArchiveShape } from '../lib/core/archive.mjs'
-import { MAX_MANIFEST_BYTES, assertManifest, createManifest, finalizeManifest, readManifestFile, sha256File, summarizeManifest } from '../lib/core/manifest.mjs'
+import { MAX_MANIFEST_BYTES, assertManifest, createManifest, finalizeManifest, sha256File, serializeManifest, summarizeManifest } from '../lib/core/manifest.mjs'
 import { bundleDigest, bundleMetadata, copyPluginBundle, looksLikePlugin } from '../lib/core/plugin.mjs'
 import { SETTINGS, SETTING_BY_KEY, exportSettings, rollbackSettings, restoreSettings, settingsForRestore } from '../lib/core/settings.mjs'
 import { acquireLock, createJob, ensureLayout, latestStatus, readStatus, releaseLock, runningStatus, writeStatus } from '../lib/core/job.mjs'
@@ -180,7 +180,8 @@ async function verifyArchive(archivePath, workDir) {
   } catch (error) {
     throw new CliError(`manifest.json 无法解析：${error.message}`, 3)
   }
-  assertManifest(manifest)
+  // validates and decodes the compact v2 file tuples (v1 object entries pass through)
+  manifest = assertManifest(manifest)
   // exact member set before a single byte is extracted: a tar can carry members
   // the manifest never lists, and extraction would otherwise write them
   verifyArchiveShape(entries, manifest)
@@ -334,12 +335,19 @@ async function cmdExport({ options }) {
 
     manifest.files = walkFiles(staging)
       .filter((item) => item.rel !== 'manifest.json')
-      .map((item) => ({ path: item.rel, bytes: statSync(item.full).size }))
+      .map((item) => {
+        const stat = statSync(item.full)
+        const entry = { path: item.rel, bytes: stat.size }
+        // tar -x --no-same-permissions drops the mode bits; the restore re-applies
+        // +x from this marker, so it has to be recorded here
+        if ((stat.mode & 0o111) !== 0) entry.x = true
+        return entry
+      })
     for (const entry of manifest.files) {
       entry.sha256 = await sha256File(join(staging, entry.path))
     }
     finalizeManifest(manifest)
-    writeFileSync(join(staging, 'manifest.json'), JSON.stringify(manifest, null, 2))
+    writeFileSync(join(staging, 'manifest.json'), serializeManifest(manifest))
 
     writeStatus(layout, job.id, { phase: 'archive', progress: 80 })
     const dirEntries = archiveRootsFor(staging)
@@ -498,7 +506,7 @@ async function cmdExportSession({ options, positional }) {
     manifest.settings = []
     manifest.files = [{ path: rel, bytes: buffer.length, sha256: manifest.sessions[0].sha256 }]
     finalizeManifest(manifest)
-    writeFileSync(join(staging, 'manifest.json'), JSON.stringify(manifest, null, 2))
+    writeFileSync(join(staging, 'manifest.json'), serializeManifest(manifest))
     const name = archiveName(layout, '-session')
     const archivePath = join(layout.archives, name)
     const partPath = `${archivePath}.part`
@@ -580,6 +588,7 @@ async function cmdVerify({ options, positional }) {
       result: {
         archive: result.archivePath,
         sha256: result.sha256,
+        formatVersion: result.manifest.formatVersion,
         sessions: result.manifest.sessions.length,
         settings: result.manifest.settings.map((entry) => entry.target),
         files: result.manifest.files.length,
@@ -648,7 +657,7 @@ async function importArchive(layout, sourcePath, { force = false } = {}) {
     } catch (error) {
       throw new CliError(`manifest.json 无法解析：${error.message}`, 3)
     }
-    assertManifest(manifest)
+    manifest = assertManifest(manifest)
     verifyArchiveShape(entries, manifest)
     try { chmodSync(part, 0o600) } catch { /* shared storage may ignore modes */ }
     writeJson(sidecarPart, { ...summarizeManifest(manifest), sha256 })
@@ -1434,7 +1443,7 @@ function printHuman(command, result) {
   }
   if (command === 'verify') {
     console.log(`校验通过：${value.archive}`)
-    console.log(`  会话 ${value.sessions} 个，设置 ${value.settings.length} 项，文件 ${value.files} 个`)
+    console.log(`  会话 ${value.sessions} 个，设置 ${value.settings.length} 项，文件 ${value.files} 个（格式 v${value.formatVersion}）`)
     console.log(`  创建于 ${fmtTime(value.createdAt)}`)
     return
   }

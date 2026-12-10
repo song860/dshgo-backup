@@ -9,9 +9,9 @@ import { tmpdir } from 'node:os'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { encodeLog, decodeLog } from '../lib/core/session.mjs'
 import { latestStatus } from '../lib/core/job.mjs'
-import { backupLayout, projectKey, encodeSegment, defaultPersistentRoot, displayPath } from '../lib/core/paths.mjs'
-import { MAX_ENTRIES, archiveRootsFor, verifyArchiveShape } from '../lib/core/archive.mjs'
-import { ALLOWED_PREFIXES, ARCHIVE_ROOTS, isAllowedPath } from '../lib/core/manifest.mjs'
+import { FORMAT_VERSION, backupLayout, projectKey, encodeSegment, defaultPersistentRoot, displayPath } from '../lib/core/paths.mjs'
+import { MAX_BUFFER, MAX_ENTRIES, archiveRootsFor, verifyArchiveShape } from '../lib/core/archive.mjs'
+import { ALLOWED_PREFIXES, ARCHIVE_ROOTS, MAX_MANIFEST_BYTES, assertManifest, createManifest, finalizeManifest, isAllowedPath, prefixesForVersion, rootsForVersion, serializeManifest } from '../lib/core/manifest.mjs'
 import { rebuildIndex, scanArchiveDir, sidecarSummary } from '../lib/core/report.mjs'
 
 const CLI = new URL('../bin/dshgo-backup.mjs', import.meta.url).pathname
@@ -804,7 +804,7 @@ test('an archive carrying a symlink member is rejected', () => {
 })
 
 test('the entry limit is checked before anything is extracted', () => {
-  const manifest = { files: [{ path: 'settings/a.json' }, { path: 'settings/b.json' }] }
+  const manifest = { formatVersion: 1, files: [{ path: 'settings/a.json' }, { path: 'settings/b.json' }] }
   const entries = [
     { name: 'manifest.json', type: '-', directory: false },
     { name: 'settings', type: 'd', directory: true },
@@ -825,23 +825,40 @@ test('the entry limit is checked before anything is extracted', () => {
   )
 })
 
-test('the archive whitelist is defined once and shared by all three checks', () => {
+test('the archive whitelist is version aware and defined once', () => {
+  assert.deepEqual(ALLOWED_PREFIXES, prefixesForVersion(FORMAT_VERSION), 'the writer list must be the current version\'s list')
   assert.deepEqual(ARCHIVE_ROOTS, ALLOWED_PREFIXES.map((prefix) => prefix.slice(0, -1)))
-  const entries = [
+  assert.equal(FORMAT_VERSION, 2)
+  // v1 archives predate workspace/; a v2 archive may carry it
+  assert.deepEqual(rootsForVersion(1), ['sessions', 'settings', 'plugins'])
+  assert.deepEqual(rootsForVersion(2), ['sessions', 'settings', 'workspace', 'plugins'])
+  assert.throws(() => rootsForVersion(3), /不支持/)
+
+  const v1Entries = [
     { name: 'manifest.json', type: '-', directory: false },
-    ...ARCHIVE_ROOTS.map((root) => ({ name: root, type: 'd', directory: true })),
+    ...rootsForVersion(1).map((root) => ({ name: root, type: 'd', directory: true })),
   ]
-  const accepted = verifyArchiveShape(entries, { files: [] })
-  assert.deepEqual([...accepted.roots].sort(), [...ARCHIVE_ROOTS].sort())
-  // v1 archives must not carry workspace/ members: that is the v2 bump
-  assert.throws(() => verifyArchiveShape([...entries, { name: 'workspace', type: 'd', directory: true }], { files: [] }), /白名单/)
-  assert.equal(isAllowedPath('workspace/w1/file.txt'), false)
+  const accepted = verifyArchiveShape(v1Entries, { formatVersion: 1, files: [] })
+  assert.deepEqual([...accepted.roots].sort(), [...rootsForVersion(1)].sort())
+  assert.throws(() => verifyArchiveShape([...v1Entries, { name: 'workspace', type: 'd', directory: true }], { formatVersion: 1, files: [] }), /白名单/)
+  assert.equal(isAllowedPath('workspace/w1/file.txt', 1), false)
+  assert.equal(isAllowedPath('workspace/w1/file.txt', 2), true)
+
+  const v2Entries = [
+    { name: 'manifest.json', type: '-', directory: false },
+    ...rootsForVersion(2).map((root) => ({ name: root, type: 'd', directory: true })),
+    { name: 'workspace/w1', type: 'd', directory: true },
+    { name: 'workspace/w1/a.txt', type: '-', directory: false },
+  ]
+  const acceptedV2 = verifyArchiveShape(v2Entries, { formatVersion: 2, files: [{ path: 'workspace/w1/a.txt' }] })
+  assert.ok(acceptedV2.roots.includes('workspace'))
+
   // the export list is derived from the same roots: only existing dirs are passed to tar
   const staging = join(ROOT, 'whitelist-staging')
   rmSync(staging, { recursive: true, force: true })
   mkdirSync(join(staging, 'sessions'), { recursive: true })
   mkdirSync(join(staging, 'workspace'), { recursive: true })
-  assert.deepEqual(archiveRootsFor(staging), ['manifest.json', 'sessions'])
+  assert.deepEqual(archiveRootsFor(staging), ['manifest.json', 'sessions', 'workspace'])
 })
 
 test('the sidecar is a summary, not a second copy of the manifest', () => {
@@ -1051,6 +1068,192 @@ test('--recover-shared refuses a stale private copy of a different archive', () 
   const res = cliFail(['restore', name, '--recover-shared'], home)
   assert.ok(res !== null, 'a mismatched private copy must not be silently used')
   assert.match(res.error, /import --force|不一致/)
+})
+
+// --- phase C: archive format v2 ---
+
+/**
+ * A manifest with one workspace and one plugin, in the shape 0.1.19+ writes.
+ * Objects in memory; serializeManifest turns `files` into compact tuples.
+ */
+function v2Manifest() {
+  const manifest = createManifest({
+    dshVersion: '0.2.2-rc.1',
+    nodeVersion: '24.22.1',
+    compression: 'zstd',
+    createdBy: { plugin: 'test', version: '0.1.18' },
+  })
+  manifest.workspaces = [{
+    key: 'w1',
+    originalPath: '/root/workspace',
+    title: 'workspace',
+    files: 1,
+    bytes: 5,
+    skipped: [{ path: 'w1/.env', reason: 'excludedSensitive' }],
+  }]
+  manifest.plugins = [{
+    name: '@song860/demo',
+    safeName: 'song860-demo',
+    version: '1.0.0',
+    engines: { dsh: '>=0.2.1-rc.2 <0.3.0-0' },
+    source: 'link:/root/workspace/demo',
+  }]
+  manifest.files = [
+    { path: 'workspace/w1/run.sh', bytes: 5, sha256: 'a'.repeat(64), x: true },
+    { path: 'plugins/song860-demo/package.json', bytes: 5, sha256: 'b'.repeat(64) },
+  ]
+  finalizeManifest(manifest)
+  return manifest
+}
+
+test('v2 manifests accept workspaces, plugins and the exec marker', () => {
+  const manifest = v2Manifest()
+  assert.equal(manifest.formatVersion, 2)
+  assert.doesNotThrow(() => assertManifest(manifest))
+  // compact tuples on the wire, objects in memory
+  const encoded = JSON.parse(serializeManifest(manifest))
+  assert.ok(Array.isArray(encoded.files[0]), 'files are written as tuples')
+  assert.deepEqual(encoded.files[0], ['workspace/w1/run.sh', 5, 'a'.repeat(64), true])
+  assert.deepEqual(encoded.files[1], ['plugins/song860-demo/package.json', 5, 'b'.repeat(64)])
+  const decoded = assertManifest(encoded)
+  assert.deepEqual(decoded.files.map((entry) => entry.path), ['workspace/w1/run.sh', 'plugins/song860-demo/package.json'])
+  assert.equal(decoded.files[0].x, true, 'exec marker survives the round trip')
+  assert.equal(decoded.files[1].x, undefined, 'no marker means no exec bit')
+  assert.equal(decoded.totals.files, 2)
+  assert.equal(decoded.totals.bytes, 10)
+  // runs twice: the second pass must not re-decode or choke on objects
+  assert.doesNotThrow(() => assertManifest(decoded))
+})
+
+test('object-form files (v1) are still normalised, not rejected', () => {
+  const manifest = v2Manifest()
+  manifest.formatVersion = 1
+  delete manifest.workspaces
+  delete manifest.plugins
+  manifest.contains = { sessions: 0, attachments: 0, settings: [], plugins: false, credentials: false }
+  manifest.files = [{ path: 'settings/AGENTS.md', bytes: 2, sha256: 'c'.repeat(64) }]
+  const normalized = assertManifest(manifest)
+  assert.equal(normalized.files[0].path, 'settings/AGENTS.md')
+  assert.equal(normalized.files[0].x, undefined)
+})
+
+test('v2 manifest rejects malformed workspace and plugin metadata', () => {
+  const cases = [
+    ['workspaces is not an array', (m) => { m.workspaces = {} }, /workspaces/],
+    ['workspaces is missing', (m) => { delete m.workspaces }, /workspaces/],
+    ['duplicate workspace key', (m) => { m.workspaces.push({ ...m.workspaces[0] }) }, /key 重复/],
+    ['workspace key is not a safe segment', (m) => { m.workspaces[0].key = '../w1' }, /key 非法/],
+    ['workspace without originalPath', (m) => { delete m.workspaces[0].originalPath }, /originalPath/],
+    ['workspace file count is not an integer', (m) => { m.workspaces[0].files = '1' }, /文件数非法/],
+    ['workspace bytes are negative', (m) => { m.workspaces[0].bytes = -1 }, /字节数非法/],
+    ['workspace file outside a declared key', (m) => {
+      m.files.push({ path: 'workspace/w2/a.txt', bytes: 1, sha256: 'c'.repeat(64) })
+    }, /不属于/],
+    ['workspace file directly under the root', (m) => {
+      m.files.push({ path: 'workspace/w1', bytes: 1, sha256: 'c'.repeat(64) })
+    }, /路径非法/],
+    ['plugins is not an array', (m) => { m.plugins = {} }, /plugins/],
+    ['plugins is missing', (m) => { delete m.plugins }, /plugins/],
+    ['plugin without a name', (m) => { delete m.plugins[0].name }, /缺少 name|name/],
+    ['duplicate plugin name', (m) => { m.plugins.push({ ...m.plugins[0], safeName: 'other' }) }, /插件重复/],
+    ['plugin safeName escapes the package dir', (m) => { m.plugins[0].safeName = '../evil' }, /safeName/],
+    ['duplicate plugin safeName', (m) => { m.plugins.push({ ...m.plugins[0], name: '@song860/other' }) }, /safeName 重复/],
+    ['plugin file outside a declared package', (m) => {
+      m.files.push({ path: 'plugins/unknown/package.json', bytes: 1, sha256: 'c'.repeat(64) })
+    }, /不属于/],
+    ['plugin file directly under the root', (m) => {
+      m.files.push({ path: 'plugins/song860-demo', bytes: 1, sha256: 'c'.repeat(64) })
+    }, /路径非法/],
+    ['exec marker is not a boolean', (m) => { m.files[0].x = 'yes' }, /执行位/],
+    ['tuple exec marker is not a boolean', (m) => { m.files[0] = ['workspace/w1/run.sh', 5, 'a'.repeat(64), 'yes'] }, /执行位/],
+    ['unknown archive version', (m) => { m.formatVersion = 3 }, /不支持的归档版本/],
+  ]
+  for (const [label, mutate, pattern] of cases) {
+    const manifest = structuredClone(v2Manifest())
+    mutate(manifest)
+    assert.throws(() => assertManifest(manifest), pattern, label)
+  }
+})
+
+test('v1 archives keep the narrower whitelist', () => {
+  const manifest = v2Manifest()
+  manifest.formatVersion = 1
+  delete manifest.plugins
+  manifest.files = [{ path: 'workspace/w1/run.sh', bytes: 5, sha256: 'a'.repeat(64) }]
+  assert.throws(() => assertManifest(manifest), /白名单外/)
+})
+
+test('contains counts workspaces and plugins', () => {
+  const manifest = v2Manifest()
+  assert.equal(manifest.contains.workspaces, 1)
+  assert.equal(manifest.contains.plugins, 1)
+  assert.equal(typeof manifest.contains.plugins, 'number', 'plugins is a count, not a boolean')
+  const empty = createManifest({ dshVersion: 'x', nodeVersion: 'y', compression: 'zstd', createdBy: { plugin: 'p', version: '1' } })
+  finalizeManifest(empty)
+  assert.equal(empty.contains.workspaces, 0)
+  assert.equal(empty.contains.plugins, 0)
+  assert.deepEqual(empty.workspaces, [])
+  assert.deepEqual(empty.plugins, [])
+})
+
+test('exported manifests use compact tuples and no indentation', () => {
+  const home = freshHome('tuplehome')
+  const exp = cli(['export', '--settings', 'none', '--no-mirror'], home)
+  const raw = execFileSync('tar', ['-xOf', exp.result.archive, 'manifest.json'], { encoding: 'utf8' })
+  assert.equal(raw.includes('\n'), false, 'manifest must be written without indentation')
+  const manifest = JSON.parse(raw)
+  assert.equal(manifest.formatVersion, 2)
+  assert.ok(manifest.files.length > 0)
+  for (const entry of manifest.files) assert.equal(entry.length, 3, `expected a tuple, got ${JSON.stringify(entry)}`)
+  assert.deepEqual(manifest.workspaces, [], 'no workspace exported yet')
+  assert.deepEqual(manifest.plugins, [])
+  assert.equal(manifest.contains.workspaces, 0)
+  assert.equal(manifest.contains.plugins, 0)
+  const verified = cli(['verify', exp.result.name], home)
+  assert.equal(verified.result.formatVersion, 2)
+})
+
+/** Rewrite an archive manifest into the pre-0.1.18 shape (v1, object files). */
+function repackAsV1(sourceArchive) {
+  return repackArchive(sourceArchive, (dir) => {
+    const file = join(dir, 'manifest.json')
+    const manifest = JSON.parse(readFileSync(file, 'utf8'))
+    manifest.formatVersion = 1
+    delete manifest.workspaces
+    delete manifest.plugins
+    manifest.contains = {
+      sessions: manifest.sessions.length,
+      attachments: 0,
+      settings: manifest.settings.map((entry) => entry.target),
+      plugins: false,
+      credentials: false,
+    }
+    manifest.files = manifest.files.map((entry) => {
+      const [path, bytes, sha256, x] = Array.isArray(entry) ? entry : [entry.path, entry.bytes, entry.sha256, entry.x]
+      return x === true ? { path, bytes, sha256, x: true } : { path, bytes, sha256 }
+    })
+    writeFileSync(file, JSON.stringify(manifest, null, 2))
+  })
+}
+
+test('a v1 archive from the previous format still verifies and restores', () => {
+  const home = freshHome('v1compat')
+  const exp = cli(['export', '--settings', 'none', '--no-mirror'], home)
+  const v1 = repackAsV1(exp.result.archive)
+  const verified = cli(['verify', v1], home)
+  assert.equal(verified.ok, true)
+  assert.equal(verified.result.formatVersion, 1)
+  assert.equal(verified.result.sessions, 1)
+  const name = placeInPrivate(home, v1, 'dshgo-backup-20261210-151515.tar')
+  const restored = cli(['restore', name], home)
+  assert.equal(restored.ok, true)
+  assert.equal(restored.result.report.sessions.length, 1)
+})
+
+test('the v2 limits match the documented budget', () => {
+  assert.equal(MAX_ENTRIES, 400000)
+  assert.equal(MAX_MANIFEST_BYTES, 64 * 1024 * 1024)
+  assert.equal(MAX_BUFFER, 128 * 1024 * 1024)
 })
 
 rmSync(ROOT, { recursive: true, force: true })
