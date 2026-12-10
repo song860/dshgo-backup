@@ -113,11 +113,27 @@ const rowsOf = (node) => node.children.filter((child) => child.type === 'list').
 const rangeNode = () => panelView().children.find((node) => node.type === 'options')
 
 // 「立即备份」opens the scope view now; it must not spawn a job by itself
+const backupTapAt = Date.now()
 const backup = registered.panels.backup.actions.backupNow()
 assert.equal(backup.refresh, true, 'backup opens the scope view')
+// the size walk costs seconds on a phone and the bridge kills an invoke after 3 s,
+// so it must never run on the tap's path (that showed up as 连不上插件 on device)
+assert.ok(Date.now() - backupTapAt < 500, 'opening the scope view must not walk the disk')
 assert.equal(statusFile(), null, 'opening the scope view starts nothing')
 const rangeJson = JSON.stringify(panelView())
 assert.ok(rangeJson.includes('备份范围'), `scope view rendered: ${rangeJson.slice(0, 160)}`)
+assert.ok(rangeJson.includes('统计中'), 'sizes start as 统计中, not as a stale zero')
+const rangeLabels = await (async () => {
+  const until = Date.now() + 20000
+  while (Date.now() < until) {
+    const labels = rangeNode().options.map((option) => option.label)
+    if (labels.every((label) => !label.includes('统计中'))) return labels
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+  return []
+})()
+assert.equal(rangeLabels.length, 4, 'range sizes arrive in the background')
+assert.match(rangeLabels[0], /^会话 \d+ 个（/, 'sessions carry a size once measured')
 assert.deepEqual(rangeNode().options.map((option) => option.value), ['sessions', 'settings', 'workspace', 'plugins'])
 assert.equal(rangeNode().multi, true, 'scope options are multi-select')
 // first open: the old one-tap scope, never everything (workspaces can be gigabytes)
