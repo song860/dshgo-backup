@@ -51,14 +51,29 @@ writeFileSync(join(dir3, 'session.v4.jsonl.zstd'), encodeLog({
 
 const { apply } = await import('../lib/index.js')
 
+// The host registry: the panel may call it after a restore to make the new
+// directory show up in the app's workspace list (no hand-written JSON).
+let registryEnabled = false
+const fakeRegistry = {
+  created: [],
+  fail: null,
+  async create(path) {
+    if (fakeRegistry.fail !== null) throw new Error(fakeRegistry.fail)
+    fakeRegistry.created.push(path)
+    return { path }
+  },
+}
+const hostCtx = (registered) => ({
+  dshGo: {
+    panel: (panelId, def) => { registered.panels[panelId] = def },
+    on: (handlerId, fn) => { registered.handlers[handlerId] = fn },
+  },
+  get: (name) => (registryEnabled && name === 'workspaceRegistry' ? fakeRegistry : undefined),
+})
+
 const registered = { panels: {}, handlers: {} }
 const ctx = {
-  inject: (names, fn) => fn({
-    dshGo: {
-      panel: (panelId, def) => { registered.panels[panelId] = def },
-      on: (handlerId, fn) => { registered.handlers[handlerId] = fn },
-    },
-  }),
+  inject: (names, fn) => fn(hostCtx(registered)),
 }
 apply(ctx)
 
@@ -603,14 +618,7 @@ registered.panels.backup.actions.closeWorkspaces()
 writeFileSync(prefsFile, JSON.stringify({ backupRange: ['plugins', 'workspace'] }))
 const registered2 = { panels: {}, handlers: {} }
 const fresh = await import(`../lib/index.js?restart=${Date.now()}`)
-fresh.apply({
-  inject: (names, fn) => fn({
-    dshGo: {
-      panel: (panelId, def) => { registered2.panels[panelId] = def },
-      on: (handlerId, fn) => { registered2.handlers[handlerId] = fn },
-    },
-  }),
-})
+fresh.apply({ inject: (names, fn) => fn(hostCtx(registered2)) })
 registered2.panels.backup.actions.backupNow()
 const freshRange = registered2.panels.backup.view({}, { locale: 'zh-CN' }).children.find((node) => node.type === 'options')
 assert.deepEqual(freshRange.selected, ['workspace', 'plugins'], 'the saved scope comes back in canonical order')
@@ -667,6 +675,109 @@ assert.equal(copiedRow.copy, landedWs, 'tapping the row copies the path')
 assert.equal(copiedRow.toast, '路径已复制')
 assert.equal(registered.panels.backup.actions.copyPath({}, {}).toast, '没有可复制的路径')
 rmSync(join(HOME, 'dsh-go-backup', 'jobs', restoreJob), { recursive: true, force: true })
+
+// with the host registry available the panel adds the directory itself
+const autoJob = '20991231-235956-restore-auto'
+const autoWs = join(tmpdir(), `dshgo-auto-ws-${process.pid}`)
+mkdirSync(autoWs, { recursive: true })
+mkdirSync(join(HOME, 'dsh-go-backup', 'jobs', autoJob), { recursive: true })
+writeFileSync(join(HOME, 'dsh-go-backup', 'jobs', autoJob, 'status.json'), JSON.stringify({
+  id: autoJob,
+  kind: 'restore',
+  label: '恢复工作区',
+  state: 'done',
+  phase: 'done',
+  progress: 100,
+  startedAt: '2099-12-31T23:59:57.000Z',
+  updatedAt: '2099-12-31T23:59:57.000Z',
+  pid: 1,
+  result: { restored: 0, workspacePaths: [autoWs], workspaces: { restored: 1, failed: 0, skipped: 0 } },
+  error: null,
+}))
+registryEnabled = true
+const pendingJson = JSON.stringify(panelView())
+assert.ok(pendingJson.includes('正在加入 App 的工作区列表'), `registration starts as pending: ${pendingJson.slice(0, 120)}`)
+await new Promise((resolve) => setTimeout(resolve, 20))
+const addedJson = JSON.stringify(panelView())
+assert.ok(addedJson.includes('已自动加入 App 的工作区列表'), 'the landing directory is added to the host registry')
+assert.deepEqual(fakeRegistry.created, [autoWs], 'the host create() got the restored path')
+
+// a refused create falls back to the manual instruction instead of lying
+const failedJob = '20991231-235955-restore-refused'
+const refusedWs = join(tmpdir(), `dshgo-refused-ws-${process.pid}`)
+mkdirSync(refusedWs, { recursive: true })
+mkdirSync(join(HOME, 'dsh-go-backup', 'jobs', failedJob), { recursive: true })
+writeFileSync(join(HOME, 'dsh-go-backup', 'jobs', failedJob, 'status.json'), JSON.stringify({
+  id: failedJob,
+  kind: 'restore',
+  label: '恢复工作区',
+  state: 'done',
+  phase: 'done',
+  progress: 100,
+  startedAt: '2099-12-31T23:59:58.000Z',
+  updatedAt: '2099-12-31T23:59:58.000Z',
+  pid: 1,
+  result: { restored: 0, workspacePaths: [refusedWs], workspaces: { restored: 1, failed: 0, skipped: 0 } },
+  error: null,
+}))
+fakeRegistry.fail = '路径不存在'
+panelView()
+await new Promise((resolve) => setTimeout(resolve, 20))
+const refusedJson = JSON.stringify(panelView())
+assert.ok(refusedJson.includes('自动加入失败'), 'a refused create says so')
+assert.ok(refusedJson.includes('添加工作区'), 'and keeps the manual instruction')
+fakeRegistry.fail = null
+
+// a landing directory the user already deleted is not an error to shout about
+const goneJob = '20991231-235959-restore-gone'
+const goneWs = join(tmpdir(), `dshgo-gone-ws-${process.pid}`)
+mkdirSync(join(HOME, 'dsh-go-backup', 'jobs', goneJob), { recursive: true })
+writeFileSync(join(HOME, 'dsh-go-backup', 'jobs', goneJob, 'status.json'), JSON.stringify({
+  id: goneJob,
+  kind: 'restore',
+  label: '恢复工作区',
+  state: 'done',
+  phase: 'done',
+  progress: 100,
+  startedAt: '2099-12-31T23:59:59.000Z',
+  updatedAt: '2099-12-31T23:59:59.000Z',
+  pid: 1,
+  result: { restored: 0, workspacePaths: [goneWs], workspaces: { restored: 1, failed: 0, skipped: 0 } },
+  error: null,
+}))
+fakeRegistry.created = []
+panelView()
+await new Promise((resolve) => setTimeout(resolve, 20))
+const goneJson = JSON.stringify(panelView())
+assert.ok(goneJson.includes('已经不在了'), 'a deleted landing directory gets a plain explanation')
+assert.deepEqual(fakeRegistry.created, [], 'a missing directory is never handed to the registry')
+
+// the outcome is remembered on disk, so reopening the panel (or a restart)
+// neither re-adds the directory nor claims it is still working
+const prefsAfter = JSON.parse(readFileSync(prefsFile, 'utf8'))
+assert.equal(prefsAfter.restoreRegistrations?.[autoJob], 'added', 'the added restore is remembered')
+assert.equal(prefsAfter.restoreRegistrations?.[failedJob], 'failed', 'the refused one is remembered too')
+assert.equal(prefsAfter.restoreRegistrations?.[goneJob], 'gone', 'and so is a directory that vanished')
+fakeRegistry.created = []
+const restarted = { panels: {}, handlers: {} }
+const freshPanel = await import(`../lib/index.js?again=${Date.now()}`)
+freshPanel.apply({ inject: (names, fn) => fn(hostCtx(restarted)) })
+const reopenedJson = JSON.stringify(restarted.panels.backup.view({}, { locale: 'zh-CN' }))
+assert.deepEqual(fakeRegistry.created, [], 'a reopened panel does not re-add an already handled restore')
+assert.ok(reopenedJson.includes('已经不在了'), 'it shows the saved outcome instead of "正在加入"')
+
+rmSync(join(HOME, 'dsh-go-backup', 'jobs', autoJob), { recursive: true, force: true })
+rmSync(join(HOME, 'dsh-go-backup', 'jobs', failedJob), { recursive: true, force: true })
+rmSync(join(HOME, 'dsh-go-backup', 'jobs', goneJob), { recursive: true, force: true })
+
+// the switch is a local preference: it survives a scope change, and back
+const prefsBefore = JSON.parse(readFileSync(prefsFile, 'utf8'))
+registered.panels.backup.actions.toggleAutoRegister()
+const prefsOff = JSON.parse(readFileSync(prefsFile, 'utf8'))
+assert.equal(prefsOff.autoRegisterWorkspaces, false, 'turning auto-add off is saved')
+assert.deepEqual([...prefsOff.backupRange].sort(), [...prefsBefore.backupRange].sort(), 'the saved scope survives the switch')
+registered.panels.backup.actions.toggleAutoRegister()
+assert.equal(JSON.parse(readFileSync(prefsFile, 'utf8')).autoRegisterWorkspaces, true, 'and turning it back on')
 
 rmSync(stubDir, { recursive: true, force: true })
 rmSync(pluginSrc, { recursive: true, force: true })

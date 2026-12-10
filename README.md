@@ -228,9 +228,11 @@ node bin/dshgo-backup.mjs restore <归档> --workspace w1,w2                    
 面板里也有入口：选中带工作区的备份 → 点「恢复工作区」。视图逐条列出工作区和**将会落到的目录**
 （原路径为空/有内容/不可写都会写明），可以打开「原路径为空时直接恢复进去」（`--workspace-in-place`），
 或被占用的目标连点两次开启覆盖（`--workspace-overwrite`）；最后点「恢复工作区」再确认一次。
-恢复出来的目录要在 App 里「添加工作区」才会出现在列表；更细的控制（`--workspace-map`、
-`--workspace-dir`、只恢复某个 key）仍在命令行。面板不写 App 的 workspace 注册表，
-所以恢复完成后主界面会把落地的目录逐条列出来（点一行复制路径），照着去「添加工作区」即可。
+恢复完成后，面板会对每个落地目录调用宿主引擎的 `workspaceRegistry.create()`（和 App 自己
+「添加工作区」同一个服务），新目录直接出现在工作区列表里；这一步可以在「恢复工作区」里关掉
+（`panel.json` 的 `autoRegisterWorkspaces`，默认开）。关掉、宿主机没有该服务或登记失败时，
+主界面仍会列出目录（点一行复制路径），照着去「添加工作区」即可。面板从不手写
+`storages/workspace.json`。更细的控制（`--workspace-map`、`--workspace-dir`、只恢复某个 key）仍在命令行。
 
 ## 备份在哪
 
