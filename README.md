@@ -39,9 +39,8 @@ dsh plugin --profile web add @song860/dshgo-backup --registry https://registry.n
 方式三：命令行装这个 `.tgz`
 
 ```sh
-# Android（本 App）：共享存储默认是 /sdcard/Download/DSH-Go
+# 共享存储默认是 /sdcard/Download/DSH-Go
 dsh plugin --profile web add "/sdcard/Download/DSH-Go/song860-dshgo-backup-<版本>.tgz"
-# 桌面端换成 ~/Downloads/DSH-Go/song860-dshgo-backup-<版本>.tgz
 ```
 
 方式四：直接从 GitHub 装（需要能连 GitHub）
