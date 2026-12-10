@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -13,6 +13,7 @@ import { FORMAT_VERSION, backupLayout, projectKey, encodeSegment, defaultPersist
 import { MAX_BUFFER, MAX_ENTRIES, archiveRootsFor, verifyArchiveShape } from '../lib/core/archive.mjs'
 import { ALLOWED_PREFIXES, ARCHIVE_ROOTS, MAX_MANIFEST_BYTES, assertManifest, createManifest, finalizeManifest, isAllowedPath, prefixesForVersion, rootsForVersion, serializeManifest } from '../lib/core/manifest.mjs'
 import { rebuildIndex, scanArchiveDir, sidecarSummary } from '../lib/core/report.mjs'
+import { WORKSPACE_MAX_BYTES, WORKSPACE_MAX_FILES, checkEntryBudget, checkWorkspaceLimits, collectWorkspaceFiles, discoverWorkspaces, matchesSensitiveName, spaceNeeds } from '../lib/core/workspace.mjs'
 
 const CLI = new URL('../bin/dshgo-backup.mjs', import.meta.url).pathname
 const SOURCE_PLUGIN = fileURLToPath(new URL('..', import.meta.url))
@@ -1254,6 +1255,403 @@ test('the v2 limits match the documented budget', () => {
   assert.equal(MAX_ENTRIES, 400000)
   assert.equal(MAX_MANIFEST_BYTES, 64 * 1024 * 1024)
   assert.equal(MAX_BUFFER, 128 * 1024 * 1024)
+})
+
+// --- phase D: workspace export ---
+
+/** A workspace with every kind of entry the exporter has to classify. */
+function makeWorkspace(name, extra = null) {
+  const dir = join(ROOT, name)
+  rmSync(dir, { recursive: true, force: true })
+  mkdirSync(join(dir, '.git'), { recursive: true })
+  mkdirSync(join(dir, 'src'), { recursive: true })
+  mkdirSync(join(dir, 'bin'), { recursive: true })
+  mkdirSync(join(dir, 'empty-dir'), { recursive: true })
+  mkdirSync(join(dir, 'node_modules', 'dep'), { recursive: true })
+  writeFileSync(join(dir, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+  writeFileSync(join(dir, 'src', 'index.js'), 'export const answer = 42\n')
+  writeFileSync(join(dir, '.hidden'), 'hidden file\n')
+  writeFileSync(join(dir, 'notes.md'), 'docs: token=abcdef12345678\n')
+  writeFileSync(join(dir, 'app.log'), 'noise\n')
+  writeFileSync(join(dir, 'node_modules', 'dep', 'index.js'), 'module.exports = 1\n')
+  writeFileSync(join(dir, '.env'), 'SECRET=1\n')
+  writeFileSync(join(dir, '.env.example'), 'SECRET=\n')
+  writeFileSync(join(dir, 'bin', 'run.sh'), '#!/bin/sh\necho hi\n')
+  chmodSync(join(dir, 'bin', 'run.sh'), 0o755)
+  linkSync(join(dir, 'bin', 'run.sh'), join(dir, 'bin', 'copy.sh'))
+  symlinkSync('/etc/passwd', join(dir, 'passwd-link'))
+  if (extra !== null) extra(dir)
+  return dir
+}
+
+function workspaceHome(name, cwds) {
+  const home = join(ROOT, name)
+  rmSync(home, { recursive: true, force: true })
+  mkdirSync(join(home, 'sessions'), { recursive: true })
+  writeFileSync(join(home, 'AGENTS.md'), '# agents\n')
+  cwds.forEach((cwd, index) => writeSession(home, { id: `session-${name}-${index}`, cwd, events: events(1, name) }))
+  return home
+}
+
+function tarMembers(archive) {
+  return execFileSync('tar', ['-tf', archive], { encoding: 'utf8' })
+    .split('\n')
+    .filter(Boolean)
+    .map((name) => name.replace(/\/$/, ''))
+}
+
+function tarVerbose(archive) {
+  return execFileSync('tar', ['-tvf', archive], { encoding: 'utf8' }).split('\n').filter(Boolean)
+}
+
+function archiveManifest(archive) {
+  return JSON.parse(execFileSync('tar', ['-xOf', archive, 'manifest.json'], { encoding: 'utf8' }))
+}
+
+test('workspace discovery merges the registry and the session cwd', () => {
+  const home = join(ROOT, 'ws-discover')
+  rmSync(home, { recursive: true, force: true })
+  const a = makeWorkspace('ws-discover-a')
+  const b = makeWorkspace('ws-discover-b')
+  mkdirSync(join(home, 'storages'), { recursive: true })
+  writeFileSync(join(home, 'storages', 'workspace.json'), JSON.stringify({
+    unit: { name: 'workspace', version: 2 },
+    global: { initialized: true, workspaceIds: ['id-a'], archivedSessionIds: [] },
+    tables: {
+      workspaces: {
+        'id-a': { path: a, title: '项目 A', sessionIds: [] },
+        'id-missing': { path: join(ROOT, 'ws-gone'), title: '已删除' },
+      },
+    },
+  }))
+  writeSession(home, { id: 'session-ws-a', cwd: a, events: events(1, 'a') })
+  writeSession(home, { id: 'session-ws-b', cwd: b, events: events(1, 'b') })
+
+  const found = discoverWorkspaces({ dshHome: home })
+  assert.deepEqual(found.workspaces.map((item) => item.path), [a, b], 'registry first, cwd after, deduped')
+  assert.equal(found.workspaces[0].title, '项目 A', 'registry title survives')
+  assert.equal(found.workspaces[0].source, 'registry')
+  assert.equal(found.workspaces[1].source, 'session')
+  assert.ok(found.skipped.some((item) => item.path === join(ROOT, 'ws-gone')), 'a missing registry entry is reported')
+})
+
+test('workspace discovery refuses system dirs and the engine home', () => {
+  const home = join(ROOT, 'ws-unsafe')
+  rmSync(home, { recursive: true, force: true })
+  mkdirSync(join(home, 'sessions'), { recursive: true })
+  mkdirSync(join(home, 'dsh-go'), { recursive: true })
+  const safe = makeWorkspace('ws-unsafe-ok')
+  const bad = ['/', '/proc', '/sys', '/dev', '/data', '/sdcard', join(home, 'sessions'), join(home, 'dsh-go')]
+  const found = discoverWorkspaces({ dshHome: home, extraPaths: [...bad, safe] })
+  assert.deepEqual(found.workspaces.map((item) => item.path), [safe])
+  const reported = new Set(found.skipped.map((item) => item.path))
+  for (const path of bad) assert.ok(reported.has(path), `${path} must be reported, not silently kept`)
+})
+
+test('an empty registry falls back to session cwd discovery', () => {
+  const home = join(ROOT, 'ws-empty-registry')
+  rmSync(home, { recursive: true, force: true })
+  const dir = makeWorkspace('ws-empty-registry-dir')
+  writeSession(home, { id: 'session-empty-reg', cwd: dir, events: events(1, 'e') })
+  assert.deepEqual(discoverWorkspaces({ dshHome: home }).workspaces.map((item) => item.path), [dir])
+  // a corrupt registry must not break discovery either
+  mkdirSync(join(home, 'storages'), { recursive: true })
+  writeFileSync(join(home, 'storages', 'workspace.json'), '{not json')
+  assert.deepEqual(discoverWorkspaces({ dshHome: home }).workspaces.map((item) => item.path), [dir])
+})
+
+test('sensitive filename rules are narrow but keep the examples', () => {
+  for (const name of ['.env', '.env.local', 'server.pem', 'tls.key', 'id_rsa', 'id_rsa.pub', 'store.p12', 'credentials.json', 'my-token.txt']) {
+    assert.equal(matchesSensitiveName(name), true, `${name} must be treated as sensitive`)
+  }
+  for (const name of ['.env.example', '.env.sample', '.env.template', 'src/index.js', 'README.md', 'environment.md', 'keymap.json']) {
+    assert.equal(matchesSensitiveName(name), false, `${name} must not be treated as sensitive`)
+  }
+})
+
+test('workspace space and limit helpers stay conservative', () => {
+  const need = spaceNeeds({ files: 100, bytes: 1024 * 1024 }, { mirror: true })
+  assert.ok(need.staging >= 1024 * 1024, 'staging holds the payload')
+  assert.ok(need.archive > 1024 * 1024, 'archive has tar and manifest overhead')
+  assert.ok(need.shared >= need.archive, 'the mirror is a second copy')
+  assert.equal(spaceNeeds({ files: 0, bytes: 0 }, { mirror: false }).shared, 0)
+  assert.equal(spaceNeeds({ files: 0, bytes: 0 }, { mirror: true, out: true }).out, spaceNeeds({ files: 0, bytes: 0 }, { mirror: true }).archive)
+
+  const limits = { maxFiles: 10, maxBytes: 100, allowOversize: false }
+  assert.equal(checkWorkspaceLimits({ files: 10, bytes: 100, ...limits }), null)
+  assert.match(checkWorkspaceLimits({ files: 11, bytes: 0, ...limits }), /--allow-oversize/)
+  assert.match(checkWorkspaceLimits({ files: 0, bytes: 101, ...limits }), /--allow-oversize/)
+  assert.equal(checkWorkspaceLimits({ files: 11, bytes: 101, maxFiles: 10, maxBytes: 100, allowOversize: true }), null)
+  assert.equal(WORKSPACE_MAX_FILES, 200000)
+  assert.equal(WORKSPACE_MAX_BYTES, 20 * 1024 * 1024 * 1024)
+
+  // directories count as tar members too, so the entry budget is separate
+  assert.equal(checkEntryBudget({ files: 5, dirs: 4, extra: 1, maxEntries: 10 }), null)
+  assert.match(checkEntryBudget({ files: 5, dirs: 5, extra: 1, maxEntries: 10 }), /条目预估/)
+})
+
+test('export --with workspace packs files and records the exclusions', () => {
+  const dir = makeWorkspace('ws-export')
+  const home = workspaceHome('ws-export-home', [dir])
+  const res = cli(['export', '--with', 'workspace', '--settings', 'none', '--no-mirror'], home)
+  assert.equal(res.ok, true)
+  assert.equal(res.result.workspaces.length, 1)
+  const ws = res.result.workspaces[0]
+  assert.equal(ws.key, 'w1')
+  assert.equal(ws.path, dir)
+  assert.equal(ws.files, 7, 'seven files survive the default rules')
+
+  const members = tarMembers(res.result.archive)
+  for (const name of [
+    'workspace/w1/src/index.js',
+    'workspace/w1/.git/HEAD',
+    'workspace/w1/.hidden',
+    'workspace/w1/empty-dir',
+    'workspace/w1/bin/run.sh',
+    'workspace/w1/bin/copy.sh',
+    'workspace/w1/.env.example',
+    'workspace/w1/notes.md',
+  ]) assert.ok(members.includes(name), `${name} is missing`)
+  assert.equal(members.some((name) => name.includes('/node_modules/')), false, 'node_modules excluded by default')
+  assert.equal(members.includes('workspace/w1/.env'), false, 'sensitive file excluded by default')
+  assert.equal(members.includes('workspace/w1/app.log'), false, 'logs excluded')
+  assert.equal(members.includes('workspace/w1/passwd-link'), false, 'symlinks are never followed')
+  assert.equal(members.some((name) => name.includes('/tmp/') && !name.startsWith('workspace/')), false, 'no absolute roots')
+  assert.equal(tarVerbose(res.result.archive).some((line) => line.startsWith('h')), false, 'hardlinks are expanded')
+
+  // a content hit warns but is still packed (filename hits alone are excluded)
+  assert.ok(res.result.warnings.some((warning) => warning.includes('疑似含密钥')), 'content hit must warn')
+  assert.equal(res.result.warnings.some((warning) => warning.includes('notes.md')), true, 'the warning names the file')
+
+  const manifest = archiveManifest(res.result.archive)
+  assert.equal(manifest.contains.workspaces, 1)
+  assert.deepEqual(manifest.workspaces.map((entry) => entry.key), ['w1'])
+  assert.equal(manifest.workspaces[0].originalPath, dir)
+  assert.equal(manifest.workspaces[0].title, 'ws-export')
+  assert.equal(manifest.workspaces[0].files, ws.files)
+  assert.ok(manifest.workspaces[0].skipped.some((entry) => entry.path === 'node_modules' && entry.reason === 'node_modules'))
+  assert.ok(manifest.workspaces[0].skipped.some((entry) => entry.path === '.env' && entry.reason === 'sensitive'))
+  assert.ok(manifest.workspaces[0].skipped.some((entry) => entry.path === 'passwd-link' && entry.reason === 'symlink'))
+  const script = manifest.files.find((entry) => entry[0] === 'workspace/w1/bin/run.sh')
+  assert.equal(script.length, 4, 'the exec marker is recorded')
+  assert.equal(script[3], true)
+  const plain = manifest.files.find((entry) => entry[0] === 'workspace/w1/src/index.js')
+  assert.equal(plain.length, 3)
+
+  const verified = cli(['verify', res.result.name], home)
+  assert.equal(verified.ok, true)
+  assert.equal(verified.result.workspaces, 1)
+  assert.deepEqual(readdirSync(join(home, 'dsh-go-backup', 'tmp')), [], 'staging must be cleaned')
+})
+
+test('--include-node-modules and --include-sensitive opt back in', () => {
+  const dir = makeWorkspace('ws-include')
+  const home = workspaceHome('ws-include-home', [dir])
+  const res = cli(['export', '--with', 'workspace', '--settings', 'none', '--include-node-modules', '--include-sensitive', '--no-mirror'], home)
+  const members = tarMembers(res.result.archive)
+  assert.ok(members.includes('workspace/w1/node_modules/dep/index.js'))
+  assert.ok(members.includes('workspace/w1/.env'))
+})
+
+test('--workspace-exclude adds glob exclusions', () => {
+  const dir = makeWorkspace('ws-exclude')
+  const home = workspaceHome('ws-exclude-home', [dir])
+  const res = cli(['export', '--with', 'workspace', '--settings', 'none', '--workspace-exclude', '.git,*.md,empty-*', '--no-mirror'], home)
+  const members = tarMembers(res.result.archive)
+  assert.equal(members.some((name) => name.includes('/.git/')), false)
+  assert.equal(members.some((name) => name.endsWith('notes.md')), false)
+  assert.equal(members.includes('workspace/w1/empty-dir'), false)
+  assert.ok(members.includes('workspace/w1/src/index.js'))
+})
+
+test('several workspaces are keyed w1..wN in discovery order', () => {
+  const a = makeWorkspace('ws-multi-a')
+  const b = makeWorkspace('ws-multi-b')
+  const home = workspaceHome('ws-multi-home', [a, b])
+  const res = cli(['export', '--with', 'workspace', '--settings', 'none', '--no-mirror'], home)
+  assert.deepEqual(res.result.workspaces.map((entry) => entry.key), ['w1', 'w2'])
+  assert.deepEqual(res.result.workspaces.map((entry) => entry.path), [a, b].sort())
+  const manifest = archiveManifest(res.result.archive)
+  assert.deepEqual(manifest.workspaces.map((entry) => entry.key), ['w1', 'w2'])
+  assert.ok(manifest.files.some((entry) => entry[0] === 'workspace/w1/src/index.js'))
+  assert.ok(manifest.files.some((entry) => entry[0] === 'workspace/w2/src/index.js'))
+  assert.equal(cli(['verify', res.result.name], home).ok, true)
+})
+
+test('--workspace current picks the working directory', () => {
+  const dir = makeWorkspace('ws-current')
+  const home = join(ROOT, 'ws-current-home')
+  rmSync(home, { recursive: true, force: true })
+  mkdirSync(join(home, 'sessions'), { recursive: true })
+  const out = execFileSync(process.execPath, [
+    CLI, 'export', '--with', 'workspace', '--workspace', 'current', '--settings', 'none', '--no-mirror',
+    '--dsh-home', home, '--json',
+  ], {
+    encoding: 'utf8',
+    cwd: dir,
+    env: { ...process.env, DSHGO_PERSISTENT_DIR: process.env.DSHGO_PERSISTENT_DIR },
+  })
+  const res = JSON.parse(out)
+  assert.deepEqual(res.result.workspaces.map((entry) => entry.path), [dir])
+})
+
+test('workspace file-count limits refuse to start unless --allow-oversize', () => {
+  const dir = makeWorkspace('ws-limit')
+  const home = workspaceHome('ws-limit-home', [dir])
+  const refused = cliFail(['export', '--with', 'workspace', '--settings', 'none', '--workspace-max-files', '2', '--no-mirror'], home)
+  assert.ok(refused !== null, 'an oversized workspace must not start')
+  assert.match(refused.error, /--allow-oversize/)
+  assert.deepEqual(readdirSync(join(home, 'dsh-go-backup', 'archives')).filter((name) => name.endsWith('.tar')), [], 'nothing was written')
+  const allowed = cli(['export', '--with', 'workspace', '--settings', 'none', '--workspace-max-files', '2', '--allow-oversize', '--no-mirror'], home)
+  assert.equal(allowed.ok, true)
+  assert.ok(allowed.result.workspaces[0].files > 2)
+})
+
+test('a 1.5 GB sparse file is skipped by the default single-file limit', () => {
+  const dir = makeWorkspace('ws-sparse', (root) => {
+    writeFileSync(join(root, 'big.bin'), '')
+    truncateSync(join(root, 'big.bin'), 1536 * 1024 * 1024)
+  })
+  const home = workspaceHome('ws-sparse-home', [dir])
+  const res = cli(['export', '--with', 'workspace', '--settings', 'none', '--no-mirror'], home)
+  assert.equal(res.ok, true)
+  assert.equal(res.result.workspaces[0].skipped['too-large'], 1)
+  assert.equal(tarMembers(res.result.archive).includes('workspace/w1/big.bin'), false)
+  const status = cli(['status'], home).result.status
+  assert.equal(status.state, 'partial', 'a left-out file makes the job partial')
+  // the limit is adjustable: 1 MB refuses a 2 MB file, --allow-oversize takes it
+  const small = makeWorkspace('ws-small-limit', (root) => writeFileSync(join(root, '2mb.bin'), Buffer.alloc(2 * 1024 * 1024, 7)))
+  const smallHome = workspaceHome('ws-small-limit-home', [small])
+  const skipped = cli(['export', '--with', 'workspace', '--settings', 'none', '--workspace-max-file', '1', '--no-mirror'], smallHome)
+  assert.equal(skipped.result.workspaces[0].skipped['too-large'], 1)
+  const kept = cli(['export', '--with', 'workspace', '--settings', 'none', '--workspace-max-file', '1', '--allow-oversize', '--no-mirror'], smallHome)
+  assert.equal(kept.result.workspaces[0].skipped['too-large'], undefined)
+  assert.ok(tarMembers(kept.result.archive).includes('workspace/w1/2mb.bin'))
+})
+
+test('--with validates values, conflicts and unimplemented kinds', () => {
+  const home = freshHome('withhome')
+  const bad = cliFail(['export', '--with', 'session', '--no-mirror'], home)
+  assert.ok(bad !== null)
+  assert.match(bad.error, /--with/)
+  const conflict = cliFail(['export', '--with', 'sessions', '--workspace', '/tmp', '--no-mirror'], home)
+  assert.ok(conflict !== null)
+  assert.match(conflict.error, /workspace/)
+  const plugins = cliFail(['export', '--with', 'plugins', '--no-mirror'], home)
+  assert.ok(plugins !== null)
+  assert.match(plugins.error, /插件/)
+  // no workspace was discovered in a bare home: asking for one must say so
+  const bare = join(ROOT, 'ws-none-home')
+  rmSync(bare, { recursive: true, force: true })
+  mkdirSync(join(bare, 'sessions'), { recursive: true })
+  const empty = cliFail(['export', '--with', 'workspace', '--settings', 'none', '--no-mirror'], bare)
+  assert.ok(empty !== null)
+  assert.match(empty.error, /工作区/)
+})
+
+test('info counts discoverable workspaces', () => {
+  const dir = makeWorkspace('ws-info')
+  const home = workspaceHome('ws-info-home', [dir])
+  assert.equal(cli(['info'], home).result.workspaces, 1)
+  assert.equal(cli(['info'], freshHome('info-nows')).result.workspaces, 1, 'the session cwd is still a workspace')
+})
+
+test('collect never descends into DSH_HOME or the shared backup dir', () => {
+  const dir = makeWorkspace('ws-guard')
+  const home = join(dir, '.dsh')
+  mkdirSync(join(home, 'sessions'), { recursive: true })
+  writeFileSync(join(home, 'sessions', 'secret.zstd'), 'x')
+  writeFileSync(join(home, 'credentials.yaml'), 'key: 1\n')
+  const shared = join(dir, 'shared-backups')
+  mkdirSync(join(shared, 'backups'), { recursive: true })
+  writeFileSync(join(shared, 'backups', 'old.tar'), 'x')
+  const plan = collectWorkspaceFiles(dir, { dshHome: home, persistentRoot: shared })
+  assert.equal(plan.files.some((file) => file.rel.startsWith('.dsh')), false, 'DSH_HOME must never be packed')
+  assert.equal(plan.files.some((file) => file.rel.startsWith('shared-backups')), false, 'the mirror must never be packed')
+  assert.equal(plan.skippedCounts['dsh-home'], 1, 'the whole engine home is one skip, not a walk')
+  assert.equal(plan.skippedCounts.persistent, 1)
+  assert.ok(plan.files.some((file) => file.rel === 'src/index.js'), 'ordinary files still pack')
+})
+
+test('--workspace adds an explicit path to the discovered list', () => {
+  const a = makeWorkspace('ws-add-a')
+  const b = makeWorkspace('ws-add-b')
+  const home = workspaceHome('ws-add-home', [a])
+  const res = cli(['export', '--with', 'workspace', '--workspace', b, '--settings', 'none', '--no-mirror'], home)
+  assert.deepEqual(res.result.workspaces.map((entry) => entry.path), [a, b])
+})
+
+test('--with narrows the payload instead of always exporting everything', () => {
+  const home = freshHome('withkinds')
+  mkdirSync(join(home, 'dsh-go'), { recursive: true })
+  writeFileSync(join(home, 'dsh-go', 'ui.json'), '{"theme":"x"}\n')
+  const settingsOnly = cli(['export', '--with', 'settings', '--no-mirror'], home)
+  assert.equal(settingsOnly.result.sessions, 0)
+  const settingsMembers = tarMembers(settingsOnly.result.archive)
+  assert.equal(settingsMembers.some((name) => name.startsWith('sessions/')), false, 'sessions must not sneak in')
+  assert.ok(settingsMembers.includes('settings/dsh-go/ui.json'))
+
+  const sessionsOnly = cli(['export', '--with', 'sessions', '--no-mirror'], home)
+  assert.deepEqual(sessionsOnly.result.settings, [])
+  assert.equal(tarMembers(sessionsOnly.result.archive).some((name) => name.startsWith('settings/')), false)
+})
+
+test('--workspace-max-bytes refuses to start and --allow-oversize overrides it', () => {
+  const dir = makeWorkspace('ws-bytes', (root) => writeFileSync(join(root, 'blob.bin'), Buffer.alloc(1024 * 1024, 1)))
+  const home = workspaceHome('ws-bytes-home', [dir])
+  const refused = cliFail(['export', '--with', 'workspace', '--settings', 'none', '--workspace-max-bytes', '0.0005', '--no-mirror'], home)
+  assert.ok(refused !== null)
+  assert.match(refused.error, /--allow-oversize/)
+  const allowed = cli(['export', '--with', 'workspace', '--settings', 'none', '--workspace-max-bytes', '0.0005', '--allow-oversize', '--no-mirror'], home)
+  assert.equal(allowed.ok, true)
+})
+
+test('a malformed numeric limit is a usage error', () => {
+  const dir = makeWorkspace('ws-badnum')
+  const home = workspaceHome('ws-badnum-home', [dir])
+  const res = cliFail(['export', '--with', 'workspace', '--settings', 'none', '--workspace-max-file', 'abc', '--no-mirror'], home)
+  assert.ok(res !== null)
+  assert.match(res.error, /正数/)
+})
+
+test('restore says the workspace payload is not restored yet', () => {
+  const dir = makeWorkspace('ws-restore-warn')
+  const home = workspaceHome('ws-restore-warn-home', [dir])
+  const exp = cli(['export', '--with', 'sessions,settings,workspace', '--settings', 'none', '--no-mirror'], home)
+  const res = cli(['restore', exp.result.name], home)
+  assert.equal(res.ok, true)
+  assert.ok(
+    res.result.report.warnings.some((warning) => warning.includes('工作区') && warning.includes('不能恢复')),
+    'a restore that drops the workspace must say so',
+  )
+})
+
+test('an archive with a workspace payload imports from shared storage', () => {
+  const dir = makeWorkspace('ws-import')
+  const home = workspaceHome('ws-import-home', [dir])
+  const exp = cli(['export', '--with', 'sessions,workspace', '--settings', 'none'], home)
+  const name = exp.result.name
+  assert.equal(existsSync(join(home, 'dsh-go-backup', 'archives', name)), false, 'mirroring dropped the private copy')
+  const imported = cli(['import', name], home)
+  assert.equal(imported.result.imported, true)
+  assert.equal(cli(['verify', name], home).result.workspaces, 1)
+})
+
+test('an empty workspace still gets a manifest entry and verifies', () => {
+  const dir = join(ROOT, 'ws-empty')
+  rmSync(dir, { recursive: true, force: true })
+  mkdirSync(join(dir, 'only-empty-dir'), { recursive: true })
+  const home = workspaceHome('ws-empty-home', [dir])
+  const res = cli(['export', '--with', 'workspace', '--settings', 'none', '--no-mirror'], home)
+  assert.equal(res.ok, true)
+  assert.equal(res.result.workspaces[0].files, 0)
+  assert.equal(res.result.workspaces[0].bytes, 0)
+  const manifest = archiveManifest(res.result.archive)
+  assert.deepEqual(manifest.workspaces.map((entry) => entry.key), ['w1'])
+  assert.equal(manifest.workspaces[0].files, 0)
+  const members = tarMembers(res.result.archive)
+  assert.ok(members.includes('workspace/w1/only-empty-dir'), 'empty directories survive')
+  assert.equal(cli(['verify', res.result.name], home).ok, true)
 })
 
 rmSync(ROOT, { recursive: true, force: true })

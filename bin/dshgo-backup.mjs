@@ -2,14 +2,15 @@
 // dshgo-backup — session and host-settings backup for dsh-go.
 // Runs with plain Node; never imports engine packages, never restarts anything.
 import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs'
-import { basename, dirname, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { backupLayout, isInside, isoNow, persistentArchivesDir, persistentCliDir, persistentPluginDir, persistentRoot, projectKey, resolveDshHome, sessionDir, timestamp } from '../lib/core/paths.mjs'
 import { decodeLog, detectRootCompression, encodeLog, listSessionFiles, newSessionId, readHeader, supported, logName } from '../lib/core/session.mjs'
-import { archiveRootsFor, createArchive, extractArchive, listEntries, readMember, verifyArchiveShape } from '../lib/core/archive.mjs'
+import { MAX_ENTRIES, createArchive, extractArchive, listEntries, readMember, verifyArchiveShape } from '../lib/core/archive.mjs'
 import { MAX_MANIFEST_BYTES, assertManifest, createManifest, finalizeManifest, sha256File, serializeManifest, summarizeManifest } from '../lib/core/manifest.mjs'
 import { bundleDigest, bundleMetadata, copyPluginBundle, looksLikePlugin } from '../lib/core/plugin.mjs'
 import { SETTINGS, SETTING_BY_KEY, exportSettings, rollbackSettings, restoreSettings, settingsForRestore } from '../lib/core/settings.mjs'
+import { WORKSPACE_MAX_BYTES, WORKSPACE_MAX_FILE_BYTES, WORKSPACE_MAX_FILES, WORKSPACE_SKIP_LIMIT, checkEntryBudget, checkWorkspaceLimits, collectWorkspaceFiles, copyWorkspaceFiles, describeSkipCounts, discoverWorkspaces, isProblemReason, spaceNeeds } from '../lib/core/workspace.mjs'
 import { acquireLock, createJob, ensureLayout, latestStatus, readStatus, releaseLock, runningStatus, writeStatus } from '../lib/core/job.mjs'
 import { addIndexEntry, deleteArchive, findRestore, listReports, loadIndex, loadLedger, mergedArchives, pruneStores, rebuildIndex, removeLedgerEntry, sidecarPathFor, upsertLedgerEntry, writeJson, writeReport, readJson } from '../lib/core/report.mjs'
 
@@ -77,8 +78,14 @@ class CliError extends Error {
 
 // Any flag not listed here is a typo, not a new feature: the CLI is a write tool,
 // so silently ignoring `--sesion` would restore every session instead of one.
-const BOOLEAN_OPTIONS = new Set(['json', 'force', 'rebuild', 'allow-engine', 'include-no-cwd', 'allow-orphan', 'no-mirror', 'settings-only', 'recover-shared'])
-const VALUE_OPTIONS = new Set(['dsh-home', 'session', 'settings', 'job', 'out', 'archive', 'keep-full', 'keep-session'])
+const BOOLEAN_OPTIONS = new Set([
+  'json', 'force', 'rebuild', 'allow-engine', 'include-no-cwd', 'allow-orphan', 'no-mirror',
+  'settings-only', 'recover-shared', 'include-node-modules', 'include-sensitive', 'allow-oversize',
+])
+const VALUE_OPTIONS = new Set([
+  'dsh-home', 'session', 'settings', 'job', 'out', 'archive', 'keep-full', 'keep-session',
+  'with', 'workspace', 'workspace-exclude', 'workspace-max-file', 'workspace-max-files', 'workspace-max-bytes',
+])
 
 function parseArgs(argv) {
   const options = {}
@@ -107,6 +114,62 @@ function parseArgs(argv) {
     i++
   }
   return { options, positional }
+}
+
+// --- export scope -----------------------------------------------------------
+
+const EXPORT_KIND_LABELS = { sessions: '会话', settings: '设置', workspace: '工作区', plugins: '插件' }
+
+function parseWith(value) {
+  const kinds = String(value).split(',').map((kind) => kind.trim()).filter(Boolean)
+  if (kinds.length === 0) throw new CliError('--with 需要 sessions/settings/workspace 之一', 3)
+  if (new Set(kinds).size !== kinds.length) throw new CliError('--with 有重复项', 3)
+  for (const kind of kinds) {
+    if (!Object.hasOwn(EXPORT_KIND_LABELS, kind)) {
+      throw new CliError(`--with 不支持：${kind}（可选 sessions/settings/workspace）`, 3)
+    }
+    if (kind === 'plugins') throw new CliError('插件备份还没实现（计划 0.1.22），--with plugins 暂不可用', 3)
+  }
+  return kinds
+}
+
+/**
+ * What a full export includes. `--with` is explicit; `--workspace` alone implies
+ * workspace without silently dropping the default sessions/settings. A value
+ * that contradicts `--with` is an error, never ignored.
+ */
+function selectedKinds(options) {
+  let kinds = options.with === undefined ? ['sessions', 'settings'] : parseWith(options.with)
+  if (options.workspace !== undefined) {
+    if (options.with !== undefined && !kinds.includes('workspace')) {
+      throw new CliError('--workspace 需要 --with 里包含 workspace', 3)
+    }
+    if (!kinds.includes('workspace')) kinds = [...kinds, 'workspace']
+  }
+  return kinds
+}
+
+/** `--workspace all|current|<path,...>`; paths are resolved and validated later. */
+function parseWorkspaceSelection(value) {
+  if (value === undefined) return { mode: 'all', paths: [] }
+  const raw = String(value).trim()
+  if (raw === 'all') return { mode: 'all', paths: [] }
+  if (raw === 'current') return { mode: 'paths', paths: [resolve(process.cwd())] }
+  const paths = raw.split(',').map((item) => item.trim()).filter(Boolean)
+  if (paths.length === 0) throw new CliError('--workspace 需要 all、current 或路径列表', 3)
+  for (const path of paths) {
+    if (!isAbsolute(path)) throw new CliError(`--workspace 的路径必须写绝对路径：${path}`, 3)
+  }
+  return { mode: 'paths', paths: paths.map((path) => resolve(path)) }
+}
+
+/** A positive number option; `unit` converts MB/GB flags into bytes. */
+function numericOption(options, key, fallback, unit = 1) {
+  const raw = options[key]
+  if (raw === undefined) return fallback
+  const value = Number(raw)
+  if (!Number.isFinite(value) || value <= 0) throw new CliError(`--${key} 需要一个正数`, 3)
+  return Math.round(value * unit)
 }
 
 function human(bytes) {
@@ -259,22 +322,29 @@ function requireNoRunningJob(layout) {
 }
 
 async function cmdExport({ options }) {
-  if (!supported()) throw new CliError('当前 Node 不支持 zstd，无法读写会话', 3)
+  const kinds = selectedKinds(options)
+  const withSessions = kinds.includes('sessions')
+  const withSettings = kinds.includes('settings')
+  const withWorkspace = kinds.includes('workspace')
+  if (withSessions && !supported()) throw new CliError('当前 Node 不支持 zstd，无法读写会话', 3)
   const dshHome = resolveDshHome(options['dsh-home'])
   const layout = backupLayout(dshHome)
   ensureLayout(layout)
   requireNoRunningJob(layout)
-  const job = createJob(layout, { kind: 'export', label: '备份会话', id: options.job })
+  const label = `备份${kinds.map((kind) => EXPORT_KIND_LABELS[kind]).join('+')}`
+  const job = createJob(layout, { kind: 'export', label, id: options.job })
   const staging = join(layout.tmp, `job-${job.id}`, 'staging')
   const startedAt = Date.now()
   let partPath = null
   try {
     acquireLock(layout, job.id)
-    mkdirSync(join(staging, 'sessions'), { recursive: true })
+    if (withSessions) mkdirSync(join(staging, 'sessions'), { recursive: true })
     writeStatus(layout, job.id, { phase: 'collect', progress: 5 })
 
     const all = listSessionFiles(dshHome)
-    const candidates = all.filter((entry) => options['include-no-cwd'] ? true : entry.projectKey !== '_no-cwd')
+    const candidates = withSessions
+      ? all.filter((entry) => options['include-no-cwd'] ? true : entry.projectKey !== '_no-cwd')
+      : []
     const manifest = createManifest({
       dshVersion: dshVersion(),
       nodeVersion: process.version.replace(/^v/, ''),
@@ -321,17 +391,33 @@ async function cmdExport({ options }) {
       }
     }
 
-    writeStatus(layout, job.id, { phase: 'settings', progress: 65 })
-    const settingKeys = options.settings === undefined || options.settings === 'default'
-      ? undefined
-      : options.settings === 'none'
-        ? []
-        : String(options.settings).split(',').map((key) => key.trim()).filter(Boolean)
-    const settings = exportSettings(dshHome, staging, settingKeys)
-    for (const entry of settings) {
-      for (const warning of entry.warnings ?? []) warnings.push(`${entry.target}：${warning}`)
+    let settings = []
+    if (withSettings) {
+      writeStatus(layout, job.id, { phase: 'settings', progress: 65 })
+      const settingKeys = options.settings === undefined || options.settings === 'default'
+        ? undefined
+        : options.settings === 'none'
+          ? []
+          : String(options.settings).split(',').map((key) => key.trim()).filter(Boolean)
+      settings = exportSettings(dshHome, staging, settingKeys)
+      for (const entry of settings) {
+        for (const warning of entry.warnings ?? []) warnings.push(`${entry.target}：${warning}`)
+      }
     }
     manifest.settings = settings
+
+    let workspaceResults = []
+    let workspaceProblemSkips = 0
+    if (withWorkspace) {
+      writeStatus(layout, job.id, { phase: 'scan-workspace', progress: 68 })
+      // reused when the same run exported sessions: no second pass over the logs
+      const sessionCwds = withSessions
+        ? manifest.sessions.map((entry) => entry.cwd).filter((cwd) => typeof cwd === 'string' && cwd.startsWith('/'))
+        : null
+      const outcome = exportWorkspaces({ dshHome, layout, job, staging, options, manifest, sessionCwds, warnings })
+      workspaceResults = outcome.results
+      workspaceProblemSkips = outcome.problemSkips
+    }
 
     manifest.files = walkFiles(staging)
       .filter((item) => item.rel !== 'manifest.json')
@@ -349,12 +435,11 @@ async function cmdExport({ options }) {
     finalizeManifest(manifest)
     writeFileSync(join(staging, 'manifest.json'), serializeManifest(manifest))
 
-    writeStatus(layout, job.id, { phase: 'archive', progress: 80 })
-    const dirEntries = archiveRootsFor(staging)
+    writeStatus(layout, job.id, { phase: 'archive', progress: 90 })
     const name = archiveName(layout)
     const archivePath = join(layout.archives, name)
     partPath = `${archivePath}.part`
-    createArchive(partPath, staging, dirEntries)
+    createArchive(partPath, staging)
     const listed = new Set(listEntries(partPath).map((entry) => entry.name))
     for (const entry of manifest.files) {
       if (!listed.has(entry.path)) throw new CliError(`归档缺少已登记文件：${entry.path}`)
@@ -403,6 +488,7 @@ async function cmdExport({ options }) {
       createdAt: manifest.createdAt,
       sessions: manifest.sessions.length,
       settings: manifest.settings.map((entry) => entry.target),
+      workspaces: manifest.workspaces.length,
       totalBytes: manifest.totals.bytes,
       location: persistentPath === null ? 'private' : 'persistent',
     })
@@ -415,6 +501,9 @@ async function cmdExport({ options }) {
       bytes: archiveBytes,
       sessions: manifest.sessions.length,
       settings: manifest.settings.map((entry) => entry.target),
+      workspaces: workspaceResults,
+      workspaceFiles: workspaceResults.reduce((sum, item) => sum + item.files, 0),
+      workspaceBytes: workspaceResults.reduce((sum, item) => sum + item.bytes, 0),
       skipped,
       warnings,
       pruned,
@@ -423,7 +512,7 @@ async function cmdExport({ options }) {
       durationMs: Date.now() - startedAt,
     }
     writeStatus(layout, job.id, {
-      state: skipped.length > 0 ? 'partial' : 'done',
+      state: skipped.length > 0 || workspaceProblemSkips > 0 ? 'partial' : 'done',
       phase: 'done',
       progress: 100,
       result,
@@ -439,6 +528,160 @@ async function cmdExport({ options }) {
     releaseLock(layout, job.id)
     rmSync(join(layout.tmp, `job-${job.id}`), { recursive: true, force: true })
   }
+}
+
+function nearestExisting(path) {
+  let current = resolve(path)
+  while (!existsSync(current)) {
+    const parent = dirname(current)
+    if (parent === current) return null
+    current = parent
+  }
+  return current
+}
+
+/**
+ * Space pre-flight for a workspace payload. Staging, the private archive and the
+ * shared mirror can coexist, so the need is summed per *device* (the phone has a
+ * single physical storage behind / and /sdcard) instead of counted twice.
+ */
+function checkWorkspaceSpace({ layout, options, need }) {
+  const groups = new Map()
+  const add = (dir, bytes) => {
+    if (!(bytes > 0)) return
+    const probe = nearestExisting(dir)
+    if (probe === null) return
+    let dev
+    try { dev = statSync(probe).dev } catch { return }
+    const current = groups.get(dev) ?? { dir: probe, bytes: 0 }
+    current.bytes += bytes
+    groups.set(dev, current)
+  }
+  add(layout.tmp, need.staging)
+  add(layout.archives, need.archive)
+  if (need.shared > 0) add(persistentArchivesDir(), need.shared)
+  if (need.out > 0 && options.out !== undefined) add(resolve(options.out), need.out)
+  for (const { dir, bytes } of groups.values()) {
+    const free = freeBytes(dir)
+    if (free !== null && free < bytes) {
+      throw new CliError(`空间不足：${dir} 需要约 ${human(bytes)}，可用 ${human(free)}`, 5)
+    }
+  }
+}
+
+/**
+ * Discover, filter and copy every selected workspace into staging, then record
+ * the per-workspace manifest entries. Returns the compact report rows.
+ */
+function exportWorkspaces({ dshHome, layout, job, staging, options, manifest, sessionCwds, warnings }) {
+  const selection = parseWorkspaceSelection(options.workspace)
+  const discovery = discoverWorkspaces({
+    dshHome,
+    persistentRoot: persistentRoot(),
+    extraPaths: selection.mode === 'paths' ? selection.paths : [],
+    sessionCwds,
+  })
+  if (discovery.cwdError) warnings.push(discovery.cwdError)
+  for (const item of discovery.skipped) warnings.push(`工作区未包含：${item.path}（${item.reason}）`)
+  if (discovery.workspaces.length === 0) {
+    throw new CliError('没有可备份的工作区：没有登记过工作区，也没有会话指向可用目录', 3)
+  }
+
+  const includeNodeModules = options['include-node-modules'] === true
+  const includeSensitive = options['include-sensitive'] === true
+  const allowOversize = options['allow-oversize'] === true
+  const excludePatterns = options['workspace-exclude'] === undefined
+    ? []
+    : String(options['workspace-exclude']).split(',').map((item) => item.trim()).filter(Boolean)
+  const maxFileBytes = numericOption(options, 'workspace-max-file', WORKSPACE_MAX_FILE_BYTES, 1024 * 1024)
+  const maxFiles = numericOption(options, 'workspace-max-files', WORKSPACE_MAX_FILES)
+  const maxBytes = numericOption(options, 'workspace-max-bytes', WORKSPACE_MAX_BYTES, 1024 * 1024 * 1024)
+
+  const collected = discovery.workspaces.map((workspace) => ({
+    workspace,
+    plan: collectWorkspaceFiles(workspace.path, {
+      includeNodeModules,
+      includeSensitive,
+      excludePatterns,
+      maxFileBytes,
+      allowOversize,
+      dshHome,
+      persistentRoot: persistentRoot(),
+    }),
+  }))
+  const totalFiles = collected.reduce((sum, item) => sum + item.plan.files.length, 0)
+  const totalBytes = collected.reduce((sum, item) => sum + item.plan.totalBytes, 0)
+  const limitError = checkWorkspaceLimits({ files: totalFiles, bytes: totalBytes, maxFiles, maxBytes, allowOversize })
+  if (limitError !== null) throw new CliError(limitError, 3)
+  const totalDirs = collected.reduce((sum, item) => sum + item.plan.dirs.length, 0)
+  // sessions/settings/roots/manifest are a handful of entries; +16 is ample
+  const entryError = checkEntryBudget({
+    files: totalFiles,
+    dirs: totalDirs,
+    extra: manifest.sessions.length + 16,
+    maxEntries: MAX_ENTRIES,
+  })
+  if (entryError !== null) throw new CliError(entryError, 3)
+
+  checkWorkspaceSpace({
+    layout,
+    options,
+    need: spaceNeeds({ files: totalFiles, bytes: totalBytes }, {
+      mirror: options['no-mirror'] !== true,
+      out: options.out !== undefined,
+    }),
+  })
+
+  const results = []
+  let problemSkips = 0
+  for (let index = 0; index < collected.length; index++) {
+    const { workspace, plan } = collected[index]
+    const key = `w${index + 1}`
+    writeStatus(layout, job.id, {
+      phase: 'copy-workspace',
+      progress: 70 + Math.round((index / collected.length) * 18),
+      detail: `${workspace.path}（${index + 1}/${collected.length}）`,
+    })
+    const copied = copyWorkspaceFiles(plan, join(staging, 'workspace', key))
+    const skipCounts = { ...plan.skippedCounts }
+    for (const [reason, count] of Object.entries(copied.skippedCounts)) skipCounts[reason] = (skipCounts[reason] ?? 0) + count
+    const skipTotal = Object.values(skipCounts).reduce((sum, count) => sum + count, 0)
+    const workspaceProblems = Object.entries(skipCounts)
+      .filter(([reason]) => isProblemReason(reason))
+      .reduce((sum, [, count]) => sum + count, 0)
+    problemSkips += workspaceProblems
+    if (skipTotal > 0) warnings.push(`工作区 ${workspace.path}：跳过 ${skipTotal} 项（${describeSkipCounts(skipCounts)}）`)
+    if (plan.sensitive.length > 0) {
+      warnings.push(`工作区 ${workspace.path}：检测到 ${plan.sensitive.length} 个疑似敏感文件（默认不备份，--include-sensitive 可包含）`)
+    }
+    for (const item of plan.contentWarnings) {
+      warnings.push(`工作区文件疑似含密钥：${workspace.path}/${item.path}（${item.kinds.join('、')}）；默认仍会打包，恢复后请自行确认`)
+    }
+    if (plan.contentWarningTotal > plan.contentWarnings.length) {
+      warnings.push(`还有 ${plan.contentWarningTotal - plan.contentWarnings.length} 个文件疑似含密钥，未逐一列出`)
+    }
+    manifest.workspaces.push({
+      key,
+      originalPath: workspace.path,
+      title: workspace.title,
+      files: copied.copied.length,
+      bytes: copied.bytes,
+      skipped: [...plan.skipped, ...copied.skipped].slice(0, WORKSPACE_SKIP_LIMIT),
+    })
+    results.push({
+      key,
+      path: workspace.path,
+      title: workspace.title,
+      files: copied.copied.length,
+      bytes: copied.bytes,
+      skipped: skipCounts,
+      skippedTotal: skipTotal,
+      problemSkips: workspaceProblems,
+      sensitive: plan.sensitive.length,
+      contentWarnings: plan.contentWarningTotal,
+    })
+  }
+  return { results, problemSkips }
 }
 
 function matchesEncoded(encoded, id) {
@@ -510,7 +753,7 @@ async function cmdExportSession({ options, positional }) {
     const name = archiveName(layout, '-session')
     const archivePath = join(layout.archives, name)
     const partPath = `${archivePath}.part`
-    createArchive(partPath, staging, archiveRootsFor(staging))
+    createArchive(partPath, staging)
     const archiveSha = await sha256File(partPath)
     renameSync(partPath, archivePath)
     try { chmodSync(archivePath, 0o600) } catch { /* ignore */ }
@@ -591,6 +834,7 @@ async function cmdVerify({ options, positional }) {
         formatVersion: result.manifest.formatVersion,
         sessions: result.manifest.sessions.length,
         settings: result.manifest.settings.map((entry) => entry.target),
+        workspaces: (result.manifest.workspaces ?? []).length,
         files: result.manifest.files.length,
         bytes: result.manifest.totals.bytes,
         createdAt: result.manifest.createdAt,
@@ -1298,6 +1542,7 @@ async function cmdRestore({ options, positional }) {
       rollbackDir,
       warnings: [
         ...(source.imported ? [`已从共享存储导入私有目录（sha256 ${String(source.sha256).slice(0, 12)}）`] : []),
+        ...((manifest.workspaces ?? []).length > 0 ? [`归档包含 ${(manifest.workspaces ?? []).length} 个工作区，本版本还不能恢复工作区文件（0.1.20）`] : []),
         ...(written.length > 0 ? ['会话已写入磁盘；App 列表可能需要重新进入或重启引擎才会出现'] : []),
         ...(settingResults.some((entry) => entry.action === 'failed') ? ['部分设置未能恢复，见设置明细'] : []),
         ...(settingResults.some((entry) => entry.action === 'restored' && entry.reload === 'engine') ? ['引擎设置需重启引擎生效'] : []),
@@ -1396,6 +1641,8 @@ async function cmdInfo({ options }) {
   ensureLayout(layout)
   const sessions = listSessionFiles(dshHome)
   const index = loadIndex(layout)
+  // read-only discovery: the same list a workspace export would use
+  const discovery = discoverWorkspaces({ dshHome, persistentRoot: persistentRoot() })
   return {
     ok: true,
     result: {
@@ -1406,6 +1653,8 @@ async function cmdInfo({ options }) {
       sessions: sessions.length,
       sessionBytes: sessions.reduce((sum, entry) => sum + entry.bytes, 0),
       compression: detectRootCompression(dshHome),
+      workspaces: discovery.workspaces.length,
+      workspacePaths: discovery.workspaces.map((entry) => entry.path),
       archives: index.archives.length,
       settingsExport: SETTINGS.filter((entry) => entry.defaultExport).map((entry) => entry.key),
       settingsRestore: SETTINGS.filter((entry) => entry.defaultRestore).map((entry) => entry.key),
@@ -1423,6 +1672,13 @@ function printHuman(command, result) {
     console.log(`  大小：${human(value.bytes)}  会话：${value.sessions ?? 1}`)
     if (value.settings?.length) console.log(`  设置：${value.settings.join('、')}`)
     else console.log('  设置：未包含')
+    if (value.workspaces?.length) {
+      console.log(`  工作区：${value.workspaces.length} 个，${value.workspaceFiles} 文件 ${human(value.workspaceBytes)}`)
+      for (const item of value.workspaces) {
+        const skipped = item.skippedTotal > 0 ? `，跳过 ${item.skippedTotal} 项` : ''
+        console.log(`    ${item.key} ${item.path}（${item.files} 文件，${human(item.bytes)}${skipped}）`)
+      }
+    }
     if (value.persistentPath) console.log(`  已同步到：${value.persistentPath}`)
     if (value.pluginBundle) console.log(`  插件包：${value.pluginBundle.path}（sha256 ${String(value.pluginBundle.sha256).slice(0, 12)}）`)
     if (value.exportedTo && value.exportedTo !== value.persistentPath) console.log(`  已复制到：${value.exportedTo}`)
@@ -1443,7 +1699,7 @@ function printHuman(command, result) {
   }
   if (command === 'verify') {
     console.log(`校验通过：${value.archive}`)
-    console.log(`  会话 ${value.sessions} 个，设置 ${value.settings.length} 项，文件 ${value.files} 个（格式 v${value.formatVersion}）`)
+    console.log(`  会话 ${value.sessions} 个，设置 ${value.settings.length} 项，工作区 ${value.workspaces} 个，文件 ${value.files} 个（格式 v${value.formatVersion}）`)
     console.log(`  创建于 ${fmtTime(value.createdAt)}`)
     return
   }
@@ -1490,6 +1746,8 @@ function printHuman(command, result) {
     console.log(`DSH_HOME: ${value.dshHome}`)
     console.log(`DSH ${value.dshVersion} / Node ${value.node} / zstd ${value.zstd ? '可用' : '不可用'}`)
     console.log(`会话 ${value.sessions} 个，${human(value.sessionBytes)}，编码 ${value.compression}`)
+    console.log(`可备份工作区 ${value.workspaces} 个`)
+    for (const path of value.workspacePaths ?? []) console.log(`  ${path}`)
     console.log(`私有备份目录：${value.paths.archives}`)
     return
   }
@@ -1510,7 +1768,11 @@ async function main() {
   if (!command || command === 'help' || command === '--help') {
     console.log(`dshgo-backup ${PLUGIN_VERSION}
 用法：
-  export [--settings default|none|ui,agents] [--out <目录>] [--include-no-cwd] [--json]
+  export [--with sessions,settings,workspace] [--workspace all|current|<路径,...>]
+         [--settings default|none|ui,agents] [--workspace-exclude <glob,...>]
+         [--workspace-max-file <MB>] [--workspace-max-files <n>] [--workspace-max-bytes <GB>]
+         [--include-node-modules] [--include-sensitive] [--allow-oversize]
+         [--out <目录>] [--no-mirror] [--include-no-cwd] [--json]
   export-session <sessionId> [--out <目录>] [--json]
   import <归档> [--force] [--json]
   verify <归档> [--json]

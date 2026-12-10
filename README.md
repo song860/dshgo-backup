@@ -3,7 +3,8 @@
 [![ci](https://github.com/song860/dshgo-backup/actions/workflows/ci.yml/badge.svg)](https://github.com/song860/dshgo-backup/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/@song860/dshgo-backup)](https://www.npmjs.com/package/@song860/dshgo-backup)
 
-dsh-go 手机 App 的原生插件：备份和恢复**会话**与**主机侧设置**。
+dsh-go 手机 App 的原生插件：备份和恢复**会话**与**主机侧设置**，并把**工作区文件**打进同一个归档
+（工作区导出从 0.1.19 起；恢复在 0.1.20，面板的范围勾选在阶段 I）。
 
 特点：
 
@@ -85,6 +86,36 @@ node bin/dshgo-backup.mjs export --settings none
 ```
 
 `<profile>` 取 `$DSH_PROFILE`，默认 `web`。
+
+## 备份工作区文件
+
+工作区**不在默认备份里**（默认仍是会话 + 设置），要显式开启：
+
+```sh
+node bin/dshgo-backup.mjs export --with workspace                 # 会话 + 设置 + 所有已知工作区
+node bin/dshgo-backup.mjs export --with workspace --settings none # 只要工作区
+node bin/dshgo-backup.mjs export --with workspace --workspace /root/workspace,/root/notes
+```
+
+- **工作区发现**：`storages/workspace.json` 登记过的、所有会话 `header.cwd` 指向的、以及 `--workspace`
+  显式给的路径，按 realpath 去重。`--workspace all`（默认）用前三类；`current` 用当前命令的目录；
+  也可以给逗号分隔的绝对路径（是追加，不是替换）。登记表为空/损坏时只靠会话 cwd。
+- **拒绝的路径**：`/`、`/proc`、`/sys`、`/dev`、`/data`、`/sdcard`、`$DSH_HOME` 及其任意子目录、共享备份目录本身；
+  不存在、不可读、符号链接的目录跳过并写进报告，不会让整次备份失败。
+- **默认排除**：`node_modules`、`.cache`/`cache`/`tmp`/`.tmp`/`__pycache__`/`.venv`、`*.log`；`.git/` **默认包含**。
+  隐藏文件包含，符号链接永不跟随，硬链接展开成普通文件，空目录保留。
+  `--include-node-modules`、`--workspace-exclude 'dist,*.tmp'` 可调整。
+- **敏感文件**：文件名命中 `.env`、`.env.*`、`*.pem`、`*.key`、`id_rsa*`、`*.p12`、`*credential*`、`*token*`
+  的默认不打包（`.env.example` / `.env.sample` / `.env.template` 例外），`--include-sensitive` 才包含；
+  内容出现 `sk-`、`Bearer`、`token=`、高熵串时只告警、不排除（扫描上限 ≤256 KiB、最多 2000 个文本文件）。
+- **规模**：单文件默认 1 GB，整包默认 20 万文件 / 20 GB，按整包合计在开跑前检查，超了直接拒绝，
+  `--allow-oversize` 才放行（`--force` 只管覆盖冲突）。`--workspace-max-file <MB>`、
+  `--workspace-max-files <n>`、`--workspace-max-bytes <GB>` 可调。空间按「staging + 私有归档 + 共享副本」
+  ≈ 3× 预检，不足时退出码 5。
+- **归档里长什么样**：`workspace/w1/…`、`workspace/w2/…`（序号，tar 里没有绝对路径），manifest 里记
+  `originalPath`、`title`、文件数/字节数和跳过示例；导出结果的 `workspaces` 字段给出每个工作区的
+  跳过计数（`node_modules`、`sensitive`、`too-large` 等）。
+- **恢复**：0.1.20 实现；现在导出的归档已经能被 `verify` 校验，工作区载荷会随归档一起留在共享存储。
 
 ## 备份在哪
 
@@ -175,6 +206,7 @@ node "/sdcard/Download/DSH-Go/cli/bin/dshgo-backup.mjs" restore <归档名> --se
 ## 包含 / 不包含
 
 默认导出：全部会话（不含 `_no-cwd`）、`AGENTS.md`、`profiles/<profile>/cordis.patch.yml`、`dsh-go/ui.json`（存在时）。
+工作区文件不在默认范围内，要加 `--with workspace`（见「备份工作区文件」）。
 
 **永不包含**：`.credentials.yaml`、`sessions/.dsh-go-lifecycle/`、`session.lock`、`package.json`、
 `node_modules`、`skills/`、缓存与搜索索引。附件暂不支持备份。
@@ -198,7 +230,10 @@ node bin/dshgo-backup.mjs restore <归档> --settings ui,agents,profile-patch,mc
 
 ```sh
 node bin/dshgo-backup.mjs info
-node bin/dshgo-backup.mjs export [--settings default|none|ui,agents] [--out <目录>]
+node bin/dshgo-backup.mjs export [--with sessions,settings,workspace] [--workspace all|current|<路径,...>]
+      [--settings default|none|ui,agents] [--workspace-exclude <glob,...>]
+      [--workspace-max-file <MB>] [--workspace-max-files <n>] [--workspace-max-bytes <GB>]
+      [--include-node-modules] [--include-sensitive] [--allow-oversize] [--out <目录>]
 node bin/dshgo-backup.mjs export-session <sessionId>
 node bin/dshgo-backup.mjs list [--rebuild]
 node bin/dshgo-backup.mjs sync
@@ -215,6 +250,9 @@ node bin/dshgo-backup.mjs status [jobId]
 ## 已知限制
 
 - 附件不备份：恢复后历史图片/文件可能不显示。
+- 工作区只在 CLI 里导出（`--with workspace`），面板范围勾选在阶段 I；**工作区恢复在 0.1.20**。
+- 工作区默认排除 `node_modules` 与缓存目录；需要时用 `--include-node-modules` 等参数重新导出。
+- 工作区内容扫描只覆盖 ≤256 KiB 的常见文本文件（最多 2000 个），大文件或二进制里的密钥不会告警。
 - 设置恢复后需要重启引擎（引擎侧）或重启 App（界面）；设置可以单独恢复（面板两行入口或 `--settings-only`）。
 - 凭据不备份：换机后模型渠道要重填 Key。但如果 `AGENTS.md` 或设置文件里手写了 Key，
   备份会原样打包（导出时会给出告警，不会静默）。

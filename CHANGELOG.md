@@ -1,5 +1,29 @@
 # 变更记录
 
+## 0.1.19 — 2026-12-10
+
+- 新增：`export --with workspace` 备份工作区文件。归档内是 `workspace/w1/…`（tar 里不写绝对路径），
+  manifest 记录 `originalPath` / `title` / 文件数 / 字节数和跳过示例。
+- 工作区发现：`storages/workspace.json` 的 `tables.workspaces` 值 + 所有会话 `header.cwd` + `--workspace` 显式路径，
+  按 realpath 去重；`/`、`/proc`、`/sys`、`/dev`、`/data`、`/sdcard`、`$DSH_HOME` 及其子目录、共享备份目录一律拒绝；
+  不存在/不可读/符号链接跳过并写进报告。登记表为空或损坏时退回会话 cwd 推导。
+- 过滤：`.git` 默认包含；`node_modules`、`.cache`/`cache`/`tmp`/`.tmp`/`__pycache__`/`.venv`、`*.log` 默认排除，
+  `--include-node-modules`、`--workspace-exclude <glob,...>` 可调整。隐藏文件包含，符号链接永不跟随，
+  硬链接展开成普通文件；空目录保留。
+- 敏感文件：按文件名默认排除（`.env`、`.env.*`、`*.pem`、`*.key`、`id_rsa*`、`*.p12`、`*credential*`、`*token*`；
+  `.env.example` / `.env.sample` / `.env.template` 例外），`--include-sensitive` 才打包；内容命中
+  （`sk-`、`Bearer`、`token=`、高熵串）只告警不排除，扫描有上限（≤256 KiB、最多 2000 个文本文件）。
+- 规模：默认单文件 1 GB、整包 20 万文件 / 20 GB，按整包合计预检；超限在开跑前报错，
+  `--allow-oversize` 显式放行（与只表示覆盖冲突的 `--force` 分开）。空间预检按设备汇总
+  （staging + 私有归档 + 共享副本 ≈ 3×），不足时退出码 5。
+- 打包：tar 成员清单从 staging 树生成（`-T` filelist，避免几万文件名撞 ARG_MAX），
+  带 `--no-recursion --hard-dereference`；新增 phase `scan-workspace` / `copy-workspace`。
+  tar 条目上限（40 万）按「文件 + 目录 + 会话」预估，目录树特别多时在开跑前就拒绝。
+- 其它：`export --with sessions,settings,workspace` 决定载荷（默认仍是 sessions,settings，兼容旧行为）；
+  `--workspace all|current|<路径,...>`（默认 all）；`info` 增加可发现工作区数与路径，`verify` 输出工作区数。
+  v1 包仍可校验/恢复（v1 manifest 没有 `workspaces`，读取时按空数组处理）。
+- 未做：工作区**恢复**在 0.1.20；面板的范围勾选在阶段 I（当前面板的「立即备份」仍只备会话+设置）。
+
 ## 0.1.18 — 2026-12-10
 
 - 格式：归档升到 **v2**。manifest 新增 `workspaces` / `plugins` 元数据，tar 内可带 `workspace/` 与
