@@ -2803,6 +2803,39 @@ test('an npm plugin is installed by exact version instead of from the archive', 
   assert.equal(existsSync(join(home, 'dsh-go', 'plugins', 'npm-thing')), false)
 })
 
+test('an npm-installed backup plugin is packed so the archive can bootstrap itself', () => {
+  const from = freshHome('self-npm')
+  const profile = writePluginProfile(from, 'web', {
+    dependencies: { '@song860/dshgo-backup': '^0.1.15' },
+    bundles: ['@song860/dshgo-backup'],
+  })
+  makeNativePlugin(join(profile, 'node_modules', '@song860', 'dshgo-backup'), {
+    name: '@song860/dshgo-backup',
+    version: '0.1.15',
+    panels: ['backup'],
+  })
+
+  const exp = cli(['export', '--with', 'plugins', '--no-mirror'], from)
+  const row = exp.result.plugins[0]
+  assert.equal(row.name, '@song860/dshgo-backup')
+  assert.equal(row.kind, 'local', 'the tool is packed, not only recorded')
+  assert.ok(row.files > 0, 'files travel in the archive')
+  assert.ok(
+    exp.result.warnings.some((line) => line.includes('可离线自举')),
+    'the report explains why an npm package was packed',
+  )
+
+  const home = freshHome('self-npm-to')
+  const name = placeArchive(home, exp)
+  const stub = stubDsh()
+  const res = cli(['restore', name, '--plugins', 'auto', '--session', 'none', '--settings', 'none'], home, stub.env)
+  const restored = res.result.report.plugins[0]
+  assert.equal(restored.action, 'installed')
+  assert.equal(restored.kind, 'local')
+  assert.ok(existsSync(join(home, 'dsh-go', 'plugins', 'song860-dshgo-backup', 'package.json')))
+  assert.match(stub.calls()[0], /^plugin --profile web add \/.*song860-dshgo-backup$/, 'installed from the packed copy')
+})
+
 test('engines.dsh ranges are compared leniently and an unknown range never blocks', () => {
   assert.equal(satisfiesDshRange('>=0.2.1-rc.2 <0.3.0-0', '0.2.2-rc.1'), true)
   assert.equal(satisfiesDshRange('>=0.2.1-rc.2 <0.3.0-0', '0.3.0-0'), false)

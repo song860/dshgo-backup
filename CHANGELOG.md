@@ -27,6 +27,7 @@
   已安装时警告写明 `--plugins @song860/dshgo-backup --force` 才能覆盖/升级；显式点名装回时警告
   「当前运行的副本会被替换，装完需重启引擎」。
 - npm 安装的插件不进包：按 `name@version` 交给 `dsh plugin add` 联网装（无 integrity 校验，见已知限制）。
+  **例外**：备份插件自身即使来自 npm 也整包打包源码（`kind` 记 local），归档可离线自举。
 - sidecar 摘要的 `plugins` 从 `{name, version}` 扩展为 `{name, version, safeName, kind, restorable, problem?}`：
   面板要在动手之前就显示「已存在 · 将跳过」。旧 sidecar 没有这些字段时按「可恢复」处理（与 CLI 同规则）。
 - 面板：选中带插件的备份后多一行「恢复插件（N 个，可装回 M 个 · 需重启引擎）」，进去逐项「装回」；
@@ -37,13 +38,14 @@
   任务状态新增 `plugins: {installed, failed, skipped}` 与 `pluginNames`；归档里有插件但本次没装时会写警告。
 - 恢复说明不再写死 `/root/.dsh`：写入本次实际 `DSH_HOME`（桌面与他人的机器上同样正确），
   并加回归断言（说明里不得出现 `/root/.dsh`）。
-- 测试：合成测试 124 → **139 项全过**，`panel-smoke` 通过。新增 15 项：本地插件装回并调用 `dsh plugin add`、
+- 测试：合成测试 124 → **140 项全过**，`panel-smoke` 通过。新增 16 项：本地插件装回并调用 `dsh plugin add`、
   已存在默认跳过（含 `--allow-oversize` 不覆盖）、profile 已登记跳过、不可恢复跳过并 `partial`、
   未知/不可恢复包名退出 3、`--plugins` 默认不装、共享盘归档须先 `import`、`add` 失败回滚
   （package.json/lockfile/node_modules/目标目录）、`--force` 失败时旧目录复原、`dsh` 不在 PATH、
   `engines.dsh` 不匹配与 `--allow-engine` 的 allow-version → add 顺序、npm 插件按版本安装、
   `engines.dsh` 范围比较与 300 s 超时常量、`auto` 在本机未装时装回插件自身、已安装时跳过并提示
-  `--force`（显式点名 + `--force` 覆盖改名）。面板 smoke 新增插件入口、确认态、冲突文案与
+  `--force`（显式点名 + `--force` 覆盖改名）、npm 安装的备份插件自身仍整包打包并可离线装回。
+  面板 smoke 新增插件入口、确认态、冲突文案与
   「全部恢复不装插件」的断言。
 - 真机数据（2026-12-10，只读真实 `profiles`/`dsh-go/plugins`/`sessions` 副本 + 临时 `DSH_HOME` + PATH 上的
   stub `dsh`，未写 `/sdcard`、未动真实 profile）：`--with plugins` 0.34 s / 2 插件 / 27 文件；

@@ -164,6 +164,8 @@ node bin/dshgo-backup.mjs restore <归档> --plugins local-agentmemory --session
 - **版本不匹配默认拒绝**：按当前 DSH 版本比 `engines.dsh`；`--allow-engine` 会先写一个**只对这个版本**生效的
   豁免（`dsh plugin allow-version … --accept-risk`）再装。检测不到引擎版本时加 `--dsh-version <版本>`。
 - **npm 插件**不进包：按 `name@version` 交给 `dsh plugin add` 联网装（不校验 integrity）。
+  例外是**本插件自身**：导出插件时即使它来自 npm，也整包打包源码（`kind` 记 local），
+  这样归档里自带工具，离线也能从 `tar -xf` 取出 `bin/dshgo-backup.mjs` 自举。
 - **不可恢复的插件**（缺 `dsh.bundle.patch` / 入口）在 `auto` 下跳过并写明原因、任务 `partial`；
   显式点名它直接报用法错误。
 - **`auto` 与备份插件自身**：只有本机**已经装了**（profile 登记，或 `dsh-go/plugins/<safeName>` 里有目录）
@@ -274,6 +276,9 @@ node "/sdcard/Download/DSH-Go/cli/bin/dshgo-backup.mjs" restore <归档名> --se
 
 恢复只读**私有目录**：共享存储里的归档要先 `import`（复制进私有目录并打印 sha256），
 `--recover-shared` 会让 `restore` 自动先导入。面板点恢复时已经默认带这个旗标。
+
+如果备份时带了插件（`--with plugins`），归档里也含本插件自身的源码（即使它是 npm 装的）：
+离线且没有共享存储副本时，可以直接 `tar -xf <归档> plugins/<safeName>` 取出 `bin/dshgo-backup.mjs` 运行。
 
 ## 恢复行为
 

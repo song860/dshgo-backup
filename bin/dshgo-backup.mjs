@@ -629,12 +629,21 @@ function exportPlugins({ dshHome, layout, job, staging, options, manifest, warni
   const includeNodeModules = options['include-node-modules'] === true
   const collected = []
   for (const plugin of discovery.plugins) {
-    if (plugin.kind === 'npm') {
+    // The archive has to carry the tool itself: after an uninstall, a host with
+    // no npm/registry and no shared copy would otherwise have no way to run the
+    // restore. Its source is small (a few hundred KB), so it is packed even when
+    // it came from npm — `kind` becomes local so the restore copies it offline.
+    const isSelf = plugin.name === PLUGIN_NAME
+    if (plugin.kind === 'npm' && !isSelf) {
       collected.push({
         plugin,
         plan: { files: [], dirs: [], totalBytes: 0, skipped: [], skippedCounts: {}, problemSkips: 0 },
       })
       continue
+    }
+    if (plugin.kind === 'npm') {
+      plugin.kind = 'local'
+      warnings.push(`插件 ${plugin.name} 是 npm 包，已额外打包源码：归档自带这个工具，可离线自举`)
     }
     try {
       collected.push({ plugin, plan: collectPluginFiles(plugin.sourcePath, { includeNodeModules }) })
