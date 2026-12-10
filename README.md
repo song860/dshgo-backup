@@ -39,7 +39,9 @@ dsh plugin --profile web add @song860/dshgo-backup --registry https://registry.n
 方式三：命令行装这个 `.tgz`
 
 ```sh
-dsh plugin --profile web add ~/Download/song860-dshgo-backup-<版本>.tgz
+# Android（本 App）：共享存储默认是 /sdcard/Download/DSH-Go
+dsh plugin --profile web add "/sdcard/Download/DSH-Go/song860-dshgo-backup-<版本>.tgz"
+# 桌面端换成 ~/Downloads/DSH-Go/song860-dshgo-backup-<版本>.tgz
 ```
 
 方式四：直接从 GitHub 装（需要能连 GitHub）
@@ -64,7 +66,7 @@ dsh plugin --profile web add "$PWD"
 dsh plugin --profile web remove @song860/dshgo-backup
 ```
 
-发布到 npm 不等于进了 DSH Go 插件市场：市场安装前会核对 registry 摘要，是否收录由官方决定，我这边没有提交通道。
+发布到 npm 不等于进了 DSH Go 插件市场：市场安装前会核对 registry 摘要，是否收录由官方决定，目前没有提交通道。
 
 ## 用在哪
 
@@ -442,7 +444,7 @@ node test/synthetic.mjs      # 合成环境端到端（用临时 DSH_HOME，不�
 node test/panel-smoke.mjs    # 插件壳 + CLI 子进程烟测
 ```
 
-需要 Node 24（用到内置 zstd）和 `tar`。
+需要 Node ≥ 22.15（用到内置 zstd）和 `tar`；CI 在 Node 24 上跑。
 
 改了 `lib/` 里的代码要重启引擎；只改 `package.json` 清单会自动重读。
 注意 `$DSH_HOME/dsh-go-backup/runtime/<版本>/` 的 CLI 副本只在**缺失**时复制，
