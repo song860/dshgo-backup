@@ -42,6 +42,13 @@ git tag -a v0.1.10 -m "v0.1.10"
 git push origin main --tags
 ```
 
+本机没有全局 `credential.helper`（HTTPS remote），推送用已登录的 `gh` 当代理解：
+
+```sh
+git -c credential.helper='!gh auth git-credential' push origin main
+git -c credential.helper='!gh auth git-credential' push origin v0.1.10
+```
+
 ## 5. 检查将要公开的内容
 
 ```sh
@@ -67,8 +74,24 @@ npm publish --registry https://registry.npmjs.org --access public
   这类 token 只能发布，不能 `unpublish`、不能建/删 token、不能改 trusted publishing——
   npm 2026-07-31 起收紧这些操作，2027 年 1 月还会收回它的直接发布能力。
 
-新包首次发布会先返回 `202 Accepted`，registry 里短暂出现占位版本 `0.0.0-stage`，
-几分钟后正式版本才可查。不要重复发布，先等 3–5 分钟再 `npm view` 核对。
+发布会返回 `202 Accepted`（**已存在的包也一样**，0.1.24 / 0.1.25 实测），registry 要过一会儿才出现新版本。
+本机实测约 **15–20 分钟**：0.1.24 发布 20:22 → 20:40 可见；0.1.25 20:26 → 20:43 可见。
+等待期间 `npm view` / `whoami` 可能仍显示旧版本，**不要重复发布**；要确认就直接查接口：
+
+```sh
+curl -s https://registry.npmjs.org/@song860%2Fdshgo-backup \
+  | python3 -c "import json,sys;print(json.load(sys.stdin)['dist-tags'])"
+```
+
+发布后核对 npm 包与 Release 资产是否同源：
+
+```sh
+npm view @song860/dshgo-backup@<版本> dist.tarball --registry=https://registry.npmjs.org
+# 下载后 sha256sum，应与 gh release 里的 .tgz 一致（0.1.25 实测一致）
+```
+
+0.1.24 起还要注意：`--dsh-home` 与 `--plugins` 同时用时的子进程 `DSH_HOME` 已修（0.1.25），
+回归在 `test/synthetic.mjs` 的 stub 里断言。
 
 ## 6b. 发 GitHub Release
 
