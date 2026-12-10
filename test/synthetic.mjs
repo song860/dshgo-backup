@@ -1991,6 +1991,170 @@ test('rollback moves a restored workspace aside instead of deleting it', () => {
   assert.ok(existsSync(join(row.aside, 'src', 'index.js')))
 })
 
+// --- phase F: settings the engine and the app keep as state ---
+
+/** Write storages/workspace.json in the shape the engine uses. */
+function writeRegistry(home, { workspaces, workspaceIds, archivedSessionIds = [], extra = {} }) {
+  mkdirSync(join(home, 'storages'), { recursive: true })
+  writeFileSync(join(home, 'storages', 'workspace.json'), JSON.stringify({
+    unit: { name: 'workspace', version: 2 },
+    global: { initialized: true, workspaceIds, archivedSessionIds },
+    tables: { workspaces },
+    ...extra,
+  }, null, 2))
+}
+
+function readRegistry(home) {
+  return JSON.parse(readFileSync(join(home, 'storages', 'workspace.json'), 'utf8'))
+}
+
+test('the default export carries the workspace registry and the companion state', () => {
+  const home = freshHome('state-export')
+  const dir = makeWorkspace('ws-state-export')
+  writeRegistry(home, { workspaces: { 'id-x': { path: dir, title: '项目 X' } }, workspaceIds: ['id-x'] })
+  mkdirSync(join(home, 'companion'), { recursive: true })
+  writeFileSync(join(home, 'companion', 'state.json'), '{"v":1,"state":{"valence":0.5},"memories":[]}\n')
+
+  const res = cli(['export', '--no-mirror'], home)
+  assert.deepEqual(res.result.settings.sort(), ['AGENTS.md', 'companion/state.json', 'storages/workspace.json'])
+  const members = tarMembers(res.result.archive)
+  assert.ok(members.includes('settings/storages/workspace.json'), 'registry exported as a setting')
+  assert.ok(members.includes('settings/companion/state.json'), 'companion state exported as a setting')
+  assert.deepEqual(cli(['verify', res.result.name], home).result.settings.slice().sort(), res.result.settings)
+})
+
+test('restoring the workspace registry merges it instead of replacing it', () => {
+  const home = freshHome('registry-merge')
+  const archivedDir = makeWorkspace('ws-registry-archived')
+  const goneDir = join(ROOT, 'ws-registry-gone')
+  const localDir = makeWorkspace('ws-registry-local')
+  rmSync(goneDir, { recursive: true, force: true })
+
+  // the machine as it was when the backup was taken
+  writeRegistry(home, {
+    workspaces: {
+      'id-archived': { path: archivedDir, title: '归档项目' },
+      'id-gone': { path: goneDir, title: '已删除项目' },
+    },
+    workspaceIds: ['id-archived', 'id-gone'],
+    archivedSessionIds: ['session-1'],
+  })
+  const exp = cli(['export', '--settings', 'workspace', '--no-mirror'], home)
+
+  // the machine as it is now: one different workspace, one archived session
+  writeRegistry(home, {
+    workspaces: { 'id-local': { path: localDir, title: '本机项目' } },
+    workspaceIds: ['id-local'],
+    archivedSessionIds: ['session-2'],
+    extra: { extraTop: 'keep' },
+  })
+
+  const res = cli(['restore', exp.result.name, '--settings-only', '--settings', 'workspace', '--allow-engine'], home)
+  assert.equal(res.ok, true)
+  const merged = readRegistry(home)
+  assert.deepEqual(Object.keys(merged.tables.workspaces).sort(), ['id-archived', 'id-gone', 'id-local'])
+  assert.deepEqual(merged.global.workspaceIds, ['id-local', 'id-archived', 'id-gone'], 'local ids first, archive additions after')
+  assert.deepEqual(merged.global.archivedSessionIds, ['session-2', 'session-1'], 'archived sessions are a union')
+  assert.equal(merged.global.initialized, true)
+  assert.equal(merged.extraTop, 'keep', 'unrelated top-level fields survive')
+
+  const row = res.result.report.settings.find((item) => item.key === 'workspace')
+  assert.equal(row.action, 'restored')
+  const notes = row.warnings.join('；')
+  assert.match(notes, /已合并/)
+  assert.match(notes, /已删除项目/, 'a path that is missing locally is reported')
+  assert.match(notes, new RegExp(goneDir))
+
+  // the pre-restore registry is kept for rollback
+  const saved = join(res.result.report.rollbackDir, 'settings', 'storages', 'workspace.json')
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(saved, 'utf8')).tables.workspaces), ['id-local'])
+  const rb = cli(['rollback', res.result.report.restoreId], home)
+  assert.equal(rb.ok, true)
+  assert.deepEqual(Object.keys(readRegistry(home).tables.workspaces), ['id-local'])
+})
+
+test('restoring the registry into a home without one writes the archived copy', () => {
+  const home = freshHome('registry-cold')
+  const dir = makeWorkspace('ws-registry-cold')
+  const source = join(ROOT, 'registry-cold-source')
+  rmSync(source, { recursive: true, force: true })
+  mkdirSync(source, { recursive: true })
+  writeRegistry(source, { workspaces: { 'id-cold': { path: dir, title: '冷启动' } }, workspaceIds: ['id-cold'] })
+  writeFileSync(join(source, 'AGENTS.md'), '# agents\n')
+
+  const exp = cli(['export', '--settings', 'workspace', '--no-mirror'], source)
+  const target = freshHome('registry-cold-target')
+  const name = placeInPrivate(target, exp.result.archive, exp.result.name)
+  const res = cli(['restore', name, '--settings-only', '--settings', 'workspace', '--allow-engine'], target)
+  assert.equal(res.ok, true)
+  assert.deepEqual(readRegistry(target).global.workspaceIds, ['id-cold'])
+  const row = res.result.report.settings.find((item) => item.key === 'workspace')
+  assert.match(row.warnings.join('；'), /还没有工作区登记/)
+})
+
+test('a cross-shape registry keeps the local shape and its rows', () => {
+  const home = freshHome('registry-shape')
+  const archivedDir = makeWorkspace('ws-registry-shape-archived')
+  const localDir = makeWorkspace('ws-registry-shape-local')
+  // the archive was written by a version that stored rows instead of an object map
+  const source = join(ROOT, 'registry-shape-source')
+  rmSync(source, { recursive: true, force: true })
+  mkdirSync(source, { recursive: true })
+  mkdirSync(join(source, 'storages'), { recursive: true })
+  writeFileSync(join(source, 'storages', 'workspace.json'), JSON.stringify({
+    unit: { name: 'workspace', version: 2 },
+    global: { initialized: true, workspaceIds: ['id-archived'], archivedSessionIds: [] },
+    tables: { workspaces: [{ id: 'id-archived', path: archivedDir, title: '行形态' }] },
+  }, null, 2))
+  writeFileSync(join(source, 'AGENTS.md'), '# agents\n')
+  const exp = cli(['export', '--settings', 'workspace', '--no-mirror'], source)
+
+  writeRegistry(home, { workspaces: { 'id-local': { path: localDir, title: '本机' } }, workspaceIds: ['id-local'] })
+  const name = placeInPrivate(home, exp.result.archive, exp.result.name)
+  const res = cli(['restore', name, '--settings-only', '--settings', 'workspace', '--allow-engine'], home)
+  const merged = readRegistry(home)
+  assert.equal(Array.isArray(merged.tables.workspaces), false, 'the local object map stays an object map')
+  assert.deepEqual(Object.keys(merged.tables.workspaces).sort(), ['id-archived', 'id-local'])
+  assert.deepEqual(merged.global.workspaceIds, ['id-local', 'id-archived'])
+  const row = res.result.report.settings.find((item) => item.key === 'workspace')
+  assert.match(row.warnings.join('；'), /形态/)
+})
+
+test('a corrupt local registry is never replaced by the merge', () => {
+  const home = freshHome('registry-corrupt')
+  const dir = makeWorkspace('ws-registry-corrupt')
+  writeRegistry(home, { workspaces: { 'id-ok': { path: dir, title: '正常' } }, workspaceIds: ['id-ok'] })
+  const exp = cli(['export', '--settings', 'workspace', '--no-mirror'], home)
+  writeFileSync(join(home, 'storages', 'workspace.json'), '{ broken')
+
+  const res = cli(['restore', exp.result.name, '--settings-only', '--settings', 'workspace', '--allow-engine'], home)
+  const row = res.result.report.settings.find((item) => item.key === 'workspace')
+  assert.equal(row.action, 'failed')
+  assert.match(row.reason, /本机工作区登记/)
+  assert.equal(readFileSync(join(home, 'storages', 'workspace.json'), 'utf8'), '{ broken', 'the local file is untouched')
+  assert.equal(cli(['status'], home).result.status.state, 'partial')
+})
+
+test('the companion state round-trips and the old file lands in rollback', () => {
+  const home = freshHome('companion-state')
+  mkdirSync(join(home, 'companion'), { recursive: true })
+  const file = join(home, 'companion', 'state.json')
+  writeFileSync(file, JSON.stringify({ v: 1, state: { valence: 0.25, energy: 0.75 }, memories: [{ text: '记得' }] }))
+  const exp = cli(['export', '--settings', 'companion', '--no-mirror'], home)
+  writeFileSync(file, JSON.stringify({ v: 1, state: { valence: 0.9, energy: 0.1 }, memories: [] }))
+
+  const res = cli(['restore', exp.result.name, '--settings-only', '--settings', 'companion', '--allow-engine'], home)
+  assert.equal(res.ok, true)
+  const restored = JSON.parse(readFileSync(file, 'utf8'))
+  assert.equal(restored.state.valence, 0.25)
+  assert.deepEqual(restored.memories, [{ text: '记得' }])
+
+  const saved = join(res.result.report.rollbackDir, 'settings', 'companion', 'state.json')
+  assert.equal(JSON.parse(readFileSync(saved, 'utf8')).state.valence, 0.9)
+  cli(['rollback', res.result.report.restoreId], home)
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).state.valence, 0.9)
+})
+
 rmSync(ROOT, { recursive: true, force: true })
 rmSync(process.env.DSHGO_PERSISTENT_DIR, { recursive: true, force: true })
 console.log(`\n${passed} passed, ${failed} failed`)

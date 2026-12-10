@@ -243,7 +243,8 @@ node "/sdcard/Download/DSH-Go/cli/bin/dshgo-backup.mjs" restore <归档名> --se
 
 ## 包含 / 不包含
 
-默认导出：全部会话（不含 `_no-cwd`）、`AGENTS.md`、`profiles/<profile>/cordis.patch.yml`、`dsh-go/ui.json`（存在时）。
+默认导出：全部会话（不含 `_no-cwd`）、`AGENTS.md`、`profiles/<profile>/cordis.patch.yml`、`dsh-go/ui.json`、
+`storages/workspace.json`（工作区登记）、`companion/state.json`（伙伴状态，存在时）。
 工作区文件不在默认范围内，要加 `--with workspace`（见「备份工作区文件」）。
 
 **永不包含**：`.credentials.yaml`、`sessions/.dsh-go-lifecycle/`、`session.lock`、`package.json`、
@@ -264,12 +265,21 @@ node bin/dshgo-backup.mjs restore <归档> --settings ui,agents,profile-patch,mc
 
 `--allow-engine` 只是放行风险较高的项，不会自动选中它们；要恢复哪几项就写哪几个 key。
 
+两类设置不是「整体替换」：
+
+- `storages/workspace.json`（`workspace`）是登记表，恢复时**按 id 合并**：本机已有的登记保留，
+  归档里多出来的追加在后，`workspaceIds` 本地在前，`archivedSessionIds` 取并集；归档中某个路径在本机
+  不存在时保留登记并在报告里注明。本机登记损坏（不是合法 JSON）时这一项直接失败，不会覆盖。
+- `companion/state.json`（`companion`）整体替换，替换前把当前文件拷到 `rollback/<restoreId>/`，
+  所以可以用 `rollback` 还原。它默认**导出**、但默认**不恢复**（避免顺手把伙伴状态改回旧快照），
+  需要 `--settings companion --allow-engine` 显式指定。
+
 ## 命令行
 
 ```sh
 node bin/dshgo-backup.mjs info
 node bin/dshgo-backup.mjs export [--with sessions,settings,workspace] [--workspace all|current|<路径,...>]
-      [--settings default|none|ui,agents] [--workspace-exclude <glob,...>]
+      [--settings default|none|ui,agents,workspace,companion] [--workspace-exclude <glob,...>]
       [--workspace-max-file <MB>] [--workspace-max-files <n>] [--workspace-max-bytes <GB>]
       [--include-node-modules] [--include-sensitive] [--allow-oversize] [--out <目录>]
 node bin/dshgo-backup.mjs export-session <sessionId>
@@ -278,7 +288,7 @@ node bin/dshgo-backup.mjs sync
 node bin/dshgo-backup.mjs delete <归档名>
 node bin/dshgo-backup.mjs import <归档> [--force]
 node bin/dshgo-backup.mjs verify <归档>
-node bin/dshgo-backup.mjs restore <归档> [--session <id,...|all|none>] [--settings default|none|ui,agents]
+node bin/dshgo-backup.mjs restore <归档> [--session <id,...|all|none>] [--settings default|none|ui,agents,workspace,companion]
       [--workspace all|none|<key|原路径,...>] [--all] [--workspace-map <from>=<to>[,...]]
       [--workspace-in-place] [--workspace-overwrite] [--workspace-dir <目录>]
       [--allow-engine] [--force] [--settings-only] [--recover-shared]
@@ -296,6 +306,9 @@ node bin/dshgo-backup.mjs status [jobId]
 - 工作区默认排除 `node_modules` 与缓存目录；需要时用 `--include-node-modules` 等参数重新导出。
 - 工作区内容扫描只覆盖 ≤256 KiB 的常见文本文件（最多 2000 个），大文件或二进制里的密钥不会告警。
 - 设置恢复后需要重启引擎（引擎侧）或重启 App（界面）；设置可以单独恢复（面板两行入口或 `--settings-only`）。
+- 伙伴状态（`companion/state.json`）默认导出但不默认恢复：面板两行入口暂时没有它，要用
+  `--settings companion --allow-engine` 显式恢复（入口排在阶段 I）；工作区登记（`storages/workspace.json`）
+  恢复时按 id 合并，不会丢掉本机已有登记。
 - 凭据不备份：换机后模型渠道要重填 Key。但如果 `AGENTS.md` 或设置文件里手写了 Key，
   备份会原样打包（导出时会给出告警，不会静默）。
 - 跨 DSH 大版本不迁移：会话格式不是 v4 直接拒绝。

@@ -1484,7 +1484,7 @@ async function restoreWorkspaceSelection({ dshHome, layout, job, manifest, verif
 async function cmdRestore({ options, positional }) {
   const target = positional[0]
   if (!target) {
-    throw new CliError('用法：restore <归档> [--session <id,...|all|none>] [--settings default|none|ui,agents] '
+    throw new CliError('用法：restore <归档> [--session <id,...|all|none>] [--settings default|none|ui,agents,workspace,companion] '
       + '[--workspace all|none|<key|原路径,...>] [--all] [--allow-engine] [--force] [--settings-only] [--recover-shared]')
   }
   if (!supported()) throw new CliError('当前 Node 不支持 zstd，无法读写会话', 3)
@@ -1948,10 +1948,14 @@ function printHuman(command, result) {
     }
     if (value.summary?.restored) console.log(`  设置已恢复 ${value.summary.restored} 项`)
     if (value.summary?.failed) console.log(`  设置失败 ${value.summary.failed} 项`)
-    if (value.report.settings?.length) {
-      for (const item of value.report.settings.filter((entry) => entry.action === 'failed')) {
+    for (const item of value.report.settings ?? []) {
+      if (item.action === 'failed') {
         console.log(`    ${item.key}：${item.reason ?? '未知原因'}`)
+        continue
       }
+      // merge notes and content warnings only matter to a human reading the output
+      const notes = item.action === 'restored' ? (item.warnings ?? []) : []
+      if (notes.length > 0) console.log(`    ${item.key}：${notes.join('；')}`)
     }
     for (const warning of value.report.warnings) console.log(`  ⚠ ${warning}`)
     return
@@ -2003,7 +2007,7 @@ async function main() {
     console.log(`dshgo-backup ${PLUGIN_VERSION}
 用法：
   export [--with sessions,settings,workspace] [--workspace all|current|<路径,...>]
-         [--settings default|none|ui,agents] [--workspace-exclude <glob,...>]
+         [--settings default|none|ui,agents,workspace,companion] [--workspace-exclude <glob,...>]
          [--workspace-max-file <MB>] [--workspace-max-files <n>] [--workspace-max-bytes <GB>]
          [--include-node-modules] [--include-sensitive] [--allow-oversize]
          [--out <目录>] [--no-mirror] [--include-no-cwd] [--json]
@@ -2013,7 +2017,7 @@ async function main() {
   list [--rebuild] [--json]
   sync [--json]
   delete <归档名> [--json]
-  restore <归档> [--session <id,...|all|none>] [--settings default|none|ui,agents]
+  restore <归档> [--session <id,...|all|none>] [--settings default|none|ui,agents,workspace,companion]
           [--workspace all|none|<key|原路径,...>] [--all] [--workspace-map <from>=<to>[,...]]
           [--workspace-in-place] [--workspace-overwrite] [--workspace-dir <目录>]
           [--allow-engine] [--force] [--settings-only] [--recover-shared] [--json]

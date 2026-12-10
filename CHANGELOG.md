@@ -1,5 +1,31 @@
 # 变更记录
 
+## 0.1.21 — 2026-12-10
+
+- 新增：工作区登记 `storages/workspace.json` 纳入默认导出（设置项 `workspace`），恢复时**按 id 合并**而不是整体替换：
+  本机已有登记保留，归档里多出来的追加在后；`global.workspaceIds` 本地在前、恢复项追加，
+  `archivedSessionIds` 取并集；归档中某个路径在本机不存在时保留登记，并在报告里写明「工作区「标题」的路径在本机不存在」。
+  本机登记不是合法 JSON 时这一项直接失败（`partial`），原文件不动。合并前的文件照常进 `rollback/<restoreId>/settings/`。
+- 新增：伙伴状态 `companion/state.json` 纳入默认导出（设置项 `companion`，`reload: 'app'`）。
+  恢复是整体替换，替换前先备份当前文件到 `rollback/`，可用 `rollback` 还原；
+  `defaultRestore` 保持 `false`，避免恢复会话时顺手把伙伴状态改回旧快照，需要
+  `--settings companion --allow-engine` 显式指定。
+- 合并实现：`lib/core/settings.mjs` 新增 `mergeWorkspaceRegistry()`，兼容 `tables.workspaces`
+  的对象表与数组两种形态（数组保持数组），只合并 `workspaces` / `workspaceIds` / `archivedSessionIds`，
+  其余字段原样保留；输出仍是 2 空格缩进 + 换行，沿用原子写（临时文件 + rename）。
+- 审计：`auditSettingContent()` 增加 `skipPaths`，合并类设置不再输出泛泛的「引用的路径不存在」（改由带标题的合并提示报告），
+  疑似密钥告警保留；恢复类设置只用「恢复前请自行确认」，不再复用导出时的措辞。
+- 命令行：`restore` 的文本输出会打印已恢复设置的说明/告警（合并了多少项、哪些路径不存在），
+  `--settings` 的用法示例更新为 `ui,agents,workspace,companion`。
+- 面板：`ENGINE_SETTINGS` 只收 `reload: 'engine'` 的高风险设置，伙伴状态不会被误列进「恢复引擎设置」
+  （它需要自己的入口，排在阶段 I；CLI 与 `--allow-engine` 已可用）。
+- 测试：合成测试 106 → **111 项全过**，`panel-smoke` 通过。新增 5 项：默认导出含登记表与伙伴状态、
+  登记表合并（本地在前、并集、缺失路径标注、无关字段保留、回滚还原）、冷启动直接写入、
+  本机登记损坏时拒绝覆盖、伙伴状态往返 + 旧文件进 rollback。
+  真机数据核对（只读副本，临时 `DSH_HOME`）：真实 `workspace.json`（1 项）与 `companion/state.json`
+  导出后恢复到另一份登记（1 项）上 → 合并为 2 项、`workspaceIds` 本地在前、`archivedSessionIds` 82 条并集；
+  伙伴状态恢复后 sha256 与真实文件一致。
+
 ## 0.1.20 — 2026-12-10
 
 - 新增：`restore --workspace all|none|<key|原路径,...>` 恢复工作区文件。目标目录规则：
