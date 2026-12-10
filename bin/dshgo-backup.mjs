@@ -517,7 +517,7 @@ async function cmdExport({ options }) {
       }
       pluginBundle = await publishPluginBundle(dshHome)
       if (pluginBundle === null) warnings.push('插件包未能发布到共享存储，重装后要手动重建插件')
-      if (publishPortableCli(pluginBundle?.path ?? null) === null) warnings.push('命令行副本未能发布到共享存储')
+      if (publishPortableCli(pluginBundle?.path ?? null, dshHome) === null) warnings.push('命令行副本未能发布到共享存储')
     }
     addIndexEntry(layout, {
       file: name,
@@ -971,7 +971,7 @@ async function cmdExportSession({ options, positional }) {
       }
       pluginBundle = await publishPluginBundle(dshHome)
       if (pluginBundle === null) warnings.push('插件包未能发布到共享存储，重装后要手动重建插件')
-      if (publishPortableCli(pluginBundle?.path ?? null) === null) warnings.push('命令行副本未能发布到共享存储')
+      if (publishPortableCli(pluginBundle?.path ?? null, dshHome) === null) warnings.push('命令行副本未能发布到共享存储')
     }
     pruneStores(layout, persistentArchivesDir(), retention(options))
     const result = {
@@ -1193,7 +1193,7 @@ async function cmdImport({ options, positional }) {
  * Publish the CLI itself next to the backups: after an uninstall the private
  * dir is gone, so the tool must live on shared storage with the archive.
  */
-function publishPortableCli(pluginDir = null) {
+function publishPortableCli(pluginDir = null, dshHome = null) {
   try {
     const source = resolve(HERE, '..')
     const dest = persistentCliDir()
@@ -1207,7 +1207,7 @@ function publishPortableCli(pluginDir = null) {
       const license = join(source, 'LICENSE')
       if (existsSync(license)) cpSync(license, join(dest, 'LICENSE'))
     }
-    writeFileSync(join(dest, '恢复说明.txt'), recoveryNote(pluginDir))
+    writeFileSync(join(dest, '恢复说明.txt'), recoveryNote(pluginDir, dshHome))
     return dest
   } catch {
     return null
@@ -1350,7 +1350,7 @@ function publishedPluginInfo(layout) {
   return { path: persistentPluginDir(), sha256: meta?.sha256 ?? null, version: meta?.packageVersion ?? null }
 }
 
-function recoveryNote(pluginDir) {
+function recoveryNote(pluginDir, dshHome = null) {
   const bundleDir = persistentPluginDir()
   const cliPath = join(persistentCliDir(), 'bin', 'dshgo-backup.mjs')
   const pluginStatus = pluginDir === null
@@ -1379,7 +1379,8 @@ function recoveryNote(pluginDir) {
     '  # 也可以装 npm 上已发布的版本（要联网；npm 的 latest 可能比归档旧）：',
     '  dsh plugin --profile web add @song860/dshgo-backup',
     '',
-    '  $DSH_HOME 默认就是 /root/.dsh；变量没设置时把上面的 $DSH_HOME 换成 /root/.dsh。',
+    // never hardcode /root/.dsh: the plugin is used on other people's machines
+    `  $DSH_HOME 当前是 ${dshHome ?? '$HOME/.dsh'}；上面的 $DSH_HOME 就是它。`,
     '  目录名不要求等于包名；插件包只含运行所需文件（package.json、lib/、bin/、cordis.patch.yml、README.md），不含 test/。',
     '  装回后不用导入备份：面板直接读这个共享目录，原有备份会立刻出现在列表里。',
     '',
@@ -1546,7 +1547,7 @@ async function cmdSync({ options }) {
   const pruned = pruneStores(layout, persistentArchivesDir(), retention(options)).removed
   const plugin = await publishPluginBundle(dshHome)
   if (plugin === null) warnings.push('插件包未能发布到共享存储，重装后要手动重建插件')
-  const cli = publishPortableCli(plugin?.path ?? null)
+  const cli = publishPortableCli(plugin?.path ?? null, dshHome)
   return { ok: true, result: { mirrored, kept, skipped, pruned, cli, plugin, warnings, dir: persistentArchivesDir() } }
 }
 

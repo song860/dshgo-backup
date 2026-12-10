@@ -35,6 +35,8 @@
   「全部恢复」仍然不含插件。新增任务阶段 `install-plugin`。
 - 输出：`restore` 的文本结果列出每个插件的安装结果与 `.bak` 路径；报告新增 `plugins`（含跳过的条目）；
   任务状态新增 `plugins: {installed, failed, skipped}` 与 `pluginNames`；归档里有插件但本次没装时会写警告。
+- 恢复说明不再写死 `/root/.dsh`：写入本次实际 `DSH_HOME`（桌面与他人的机器上同样正确），
+  并加回归断言（说明里不得出现 `/root/.dsh`）。
 - 测试：合成测试 124 → **139 项全过**，`panel-smoke` 通过。新增 15 项：本地插件装回并调用 `dsh plugin add`、
   已存在默认跳过（含 `--allow-oversize` 不覆盖）、profile 已登记跳过、不可恢复跳过并 `partial`、
   未知/不可恢复包名退出 3、`--plugins` 默认不装、共享盘归档须先 `import`、`add` 失败回滚

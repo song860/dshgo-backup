@@ -565,6 +565,10 @@ test('recovery note documents the reinstall steps', () => {
   // restore only reads the private dir, so the note must say how to get there
   assert.match(note, /import <归档名>/)
   assert.match(note, /恢复只读私有目录/)
+  // the plugin is used on other people's machines: the note must name the real
+  // DSH_HOME instead of the author's /root/.dsh
+  assert.ok(note.includes(`$DSH_HOME 当前是 ${SRC}`), 'note names the actual DSH_HOME')
+  assert.equal(note.includes('/root/.dsh'), false, 'no hardcoded home directory')
 })
 
 test('plugin package is published even when the CLI runs from a runtime copy', () => {
