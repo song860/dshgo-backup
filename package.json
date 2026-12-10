@@ -1,6 +1,6 @@
 {
   "name": "@song860/dshgo-backup",
-  "version": "0.1.35",
+  "version": "0.1.36",
   "description": "dsh-go 原生插件：备份与恢复会话与主机侧设置，备份落在手机共享存储，重装 App 后仍可恢复",
   "type": "module",
   "main": "lib/index.js",

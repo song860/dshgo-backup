@@ -1543,7 +1543,7 @@ test('workspace space and limit helpers stay conservative', () => {
 test('export --with workspace packs files and records the exclusions', () => {
   const dir = makeWorkspace('ws-export')
   const home = workspaceHome('ws-export-home', [dir])
-  const res = cli(['export', '--with', 'workspace', '--settings', 'none', '--no-mirror'], home)
+  const res = cli(['export', '--with', 'workspace', '--settings', 'none', '--no-mirror', '--scan'], home)
   assert.equal(res.ok, true)
   assert.equal(res.result.workspaces.length, 1)
   const ws = res.result.workspaces[0]
@@ -1570,7 +1570,7 @@ test('export --with workspace packs files and records the exclusions', () => {
   assert.equal(members.some((name) => name.includes('/tmp/') && !name.startsWith('workspace/')), false, 'no absolute roots')
   assert.equal(tarVerbose(res.result.archive).some((line) => line.startsWith('h')), false, 'hardlinks are expanded')
 
-  // a content hit warns but is still packed (filename hits alone are excluded)
+  // with --scan a content hit warns but is still packed (filename hits alone are excluded)
   assert.ok(res.result.warnings.some((warning) => warning.includes('疑似含密钥')), 'content hit must warn')
   assert.equal(res.result.warnings.some((warning) => warning.includes('notes.md')), true, 'the warning names the file')
 
@@ -1601,48 +1601,40 @@ function writeKeyFile(dir, name, bytes, offset, key = '\nkey: sk-abcdefgh1234567
   writeFileSync(join(dir, name), body)
 }
 
-test('content audit reads text files whole up to the configured size', () => {
+test('content audit reads small text files whole', () => {
   const dir = join(ROOT, 'ws-scan-cover')
   rmSync(dir, { recursive: true, force: true })
   mkdirSync(dir, { recursive: true })
-  writeKeyFile(dir, 'large-tail.md', 390000, 390000 - 26)
-  // 2 MiB with the key a quarter in: used to fall between sampled windows
-  writeKeyFile(dir, 'mid-2m.md', 2 * 1024 * 1024, 512 * 1024)
+  writeKeyFile(dir, 'tail.md', 40000, 40000 - 26)
+  writeKeyFile(dir, 'mid.md', 60000, 30000)
   writeFileSync(join(dir, 'proj-key.md'), 'key: sk-proj-abcdefgh12345678\n')
   writeFileSync(join(dir, 'binary.md'), Buffer.alloc(64))
 
   const plan = collectWorkspaceFiles(dir, { scanSecrets: true })
   const flagged = new Set(plan.contentWarnings.map((item) => item.path))
-  assert.ok(flagged.has('large-tail.md'), 'a key at the end of a 390 KiB file must warn')
-  assert.ok(flagged.has('mid-2m.md'), 'a 2 MiB file is read whole, so its middle must be seen')
+  assert.ok(flagged.has('tail.md'), 'a key at the end of the file must warn')
+  assert.ok(flagged.has('mid.md'), 'the whole file is read, so its middle must be seen')
   assert.ok(flagged.has('proj-key.md'), 'dashes inside an sk- key must not stop the match')
   assert.equal(plan.scanned, 3, 'the binary file is not counted as scanned')
-  assert.equal(plan.scanSkipped.sampled, 0, 'nothing at this size is sampled')
+  assert.equal(plan.scanSkipped.large, 0)
   assert.equal(plan.scanSkipped.files, 0)
   assert.equal(plan.scanSkipped.budget, 0)
   rmSync(dir, { recursive: true, force: true })
 })
 
-test('content audit samples above the configured size and counts it', () => {
-  const dir = join(ROOT, 'ws-scan-sampled')
+test('content audit skips text files above the configured size instead of sampling them', () => {
+  const dir = join(ROOT, 'ws-scan-large')
   rmSync(dir, { recursive: true, force: true })
   mkdirSync(dir, { recursive: true })
-  // key right at the end: the tail window must still see it
+  // a key at the very end: a sampling window would have seen this one, the cap
+  // must not read any of it
   writeKeyFile(dir, 'tail-2m.md', 2 * 1024 * 1024, 2 * 1024 * 1024 - 26)
-  // key a quarter in: with a 1 MiB full limit this one is a known miss
-  writeKeyFile(dir, 'gap-2m.md', 2 * 1024 * 1024, 512 * 1024)
 
-  // 256 KiB full limit with 64 KiB head/tail windows: the key at 512 KiB sits in
-  // the gap between them, the one at the end is inside the tail window
-  const plan = collectWorkspaceFiles(dir, {
-    scanSecrets: true,
-    scanLimits: { fullBytes: 256 * 1024, sampleBytes: 64 * 1024 },
-  })
-  const flagged = new Set(plan.contentWarnings.map((item) => item.path))
-  assert.ok(flagged.has('tail-2m.md'), 'the tail window still sees the end of the file')
-  assert.equal(flagged.has('gap-2m.md'), false, 'a key between the windows is a known miss')
-  assert.equal(plan.scanSkipped.sampled, 2, 'both files are counted as sampled')
-  assert.ok(plan.scanBytes < 3 * 1024 * 1024, 'only head and tail are read, not the whole file')
+  const plan = collectWorkspaceFiles(dir, { scanSecrets: true, scanLimits: { fileBytes: 64 * 1024 } })
+  assert.equal(plan.contentWarningTotal, 0, 'a file past the cap is not read at all')
+  assert.equal(plan.scanned, 0)
+  assert.equal(plan.scanBytes, 0)
+  assert.equal(plan.scanSkipped.large, 1, 'the skipped file is counted')
   rmSync(dir, { recursive: true, force: true })
 })
 
@@ -1652,40 +1644,46 @@ test('content audit stays linear on a file full of one repeated character', () =
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, 'long-run.md'), 'x'.repeat(2 * 1024 * 1024))
   const started = Date.now()
-  const plan = collectWorkspaceFiles(dir, { scanSecrets: true })
+  const plan = collectWorkspaceFiles(dir, { scanSecrets: true, scanLimits: { fileBytes: 4 * 1024 * 1024 } })
   const ms = Date.now() - started
   assert.equal(plan.contentWarningTotal, 0, 'a long run of one letter is not a secret')
   assert.ok(ms < 5000, `scanning a 2 MiB run took ${ms} ms; the patterns must stay linear`)
   rmSync(dir, { recursive: true, force: true })
 })
 
-test('--no-scan skips the content audit entirely', () => {
-  const dir = makeWorkspace('ws-scan-off')
-  const home = workspaceHome('ws-scan-off-home', [dir])
-  const on = cli(['export', '--with', 'workspace', '--settings', 'none', '--no-mirror'], home)
-  assert.equal(on.ok, true)
-  assert.ok(on.result.warnings.some((warning) => warning.includes('疑似含密钥')), 'the audit runs by default')
-  const off = cli(['export', '--with', 'workspace', '--settings', 'none', '--no-mirror', '--no-scan'], home)
+test('content audit is off by default and --scan turns it on', () => {
+  const dir = makeWorkspace('ws-scan-default')
+  const home = workspaceHome('ws-scan-default-home', [dir])
+  const base = ['export', '--with', 'workspace', '--settings', 'none', '--no-mirror']
+  const off = cli(base, home)
   assert.equal(off.ok, true)
-  assert.equal(off.result.warnings.some((warning) => warning.includes('疑似含密钥')), false, '--no-scan must silence the audit')
+  assert.equal(off.result.workspaces[0].contentScan, 'off')
   assert.equal(off.result.workspaces[0].contentScanned, 0)
+  assert.equal(off.result.warnings.some((warning) => warning.includes('疑似含密钥')), false, 'no content work without --scan')
+  const on = cli([...base, '--scan'], home)
+  assert.equal(on.ok, true)
+  assert.equal(on.result.workspaces[0].contentScan, 'on')
+  assert.ok(on.result.workspaces[0].contentScanned > 0)
+  assert.ok(on.result.warnings.some((warning) => warning.includes('疑似含密钥')), '--scan reports the token in notes.md')
+  const both = cli([...base, '--scan', '--no-scan'], home)
+  assert.equal(both.result.workspaces[0].contentScan, 'off', '--no-scan still wins for old command lines')
 })
 
-test('export reports files that were only sampled', () => {
-  const dir = makeWorkspace('ws-scan-cap', (ws) => writeKeyFile(ws, 'big.md', 2 * 1024 * 1024, 2 * 1024 * 1024 - 26))
+test('export reports files skipped as too large for the content audit', () => {
+  const dir = makeWorkspace('ws-scan-cap', (ws) => writeKeyFile(ws, 'big.md', 200 * 1024, 100 * 1024))
   const home = workspaceHome('ws-scan-cap-home', [dir])
-  const res = cli(['export', '--with', 'workspace', '--settings', 'none', '--no-mirror', '--scan-max-file-size', '1'], home)
+  const res = cli(['export', '--with', 'workspace', '--settings', 'none', '--no-mirror', '--scan', '--scan-max-file-size', '64'], home)
   assert.equal(res.ok, true)
-  assert.ok(res.result.warnings.some((warning) => warning.includes('超过 1 MiB')), 'the warning names the configured limit')
+  assert.ok(res.result.warnings.some((warning) => warning.includes('超过 64 KiB')), 'the warning names the configured limit')
   const ws = res.result.workspaces[0]
-  assert.equal(ws.contentSampled, 1)
+  assert.equal(ws.contentSkippedLarge, 1)
   assert.equal(ws.contentUnscanned, 0)
 })
 
 test('--scan-max-files caps how many files are audited', () => {
   const dir = makeWorkspace('ws-scan-count')
   const home = workspaceHome('ws-scan-count-home', [dir])
-  const res = cli(['export', '--with', 'workspace', '--settings', 'none', '--no-mirror', '--scan-max-files', '1'], home)
+  const res = cli(['export', '--with', 'workspace', '--settings', 'none', '--no-mirror', '--scan', '--scan-max-files', '1'], home)
   assert.equal(res.ok, true)
   const ws = res.result.workspaces[0]
   assert.equal(ws.contentScanned, 1)

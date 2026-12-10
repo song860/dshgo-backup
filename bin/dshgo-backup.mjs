@@ -83,7 +83,7 @@ class CliError extends Error {
 const BOOLEAN_OPTIONS = new Set([
   'json', 'force', 'rebuild', 'allow-engine', 'include-no-cwd', 'allow-orphan', 'no-mirror',
   'settings-only', 'recover-shared', 'include-node-modules', 'include-sensitive', 'allow-oversize',
-  'all', 'workspace-in-place', 'workspace-overwrite', 'no-scan',
+  'all', 'workspace-in-place', 'workspace-overwrite', 'scan', 'no-scan',
 ])
 const VALUE_OPTIONS = new Set([
   'dsh-home', 'session', 'settings', 'job', 'out', 'archive', 'keep-full', 'keep-session',
@@ -787,10 +787,13 @@ function exportWorkspaces({ dshHome, layout, job, staging, options, manifest, se
   const maxFileBytes = numericOption(options, 'workspace-max-file', WORKSPACE_MAX_FILE_BYTES, 1024 * 1024)
   const maxFiles = numericOption(options, 'workspace-max-files', WORKSPACE_MAX_FILES)
   const maxBytes = numericOption(options, 'workspace-max-bytes', WORKSPACE_MAX_BYTES, 1024 * 1024 * 1024)
-  const scanSecrets = options['no-scan'] !== true
+  // The content audit is opt-in: filename rules are the real protection, and
+  // reading every file to warn about `token=` in prose was scaring users without
+  // preventing anything. --no-scan stays accepted so 0.1.34 command lines work.
+  const scanSecrets = options.scan === true && options['no-scan'] !== true
   const scanLimits = {
     maxFiles: numericOption(options, 'scan-max-files', SCAN_DEFAULTS.maxFiles),
-    fullBytes: numericOption(options, 'scan-max-file-size', SCAN_DEFAULTS.fullBytes, 1024 * 1024),
+    fileBytes: numericOption(options, 'scan-max-file-size', SCAN_DEFAULTS.fileBytes, 1024),
     totalBytes: numericOption(options, 'scan-budget', SCAN_DEFAULTS.totalBytes, 1024 * 1024),
   }
 
@@ -861,10 +864,9 @@ function exportWorkspaces({ dshHome, layout, job, staging, options, manifest, se
       warnings.push(`还有 ${plan.contentWarningTotal - plan.contentWarnings.length} 个文件疑似含密钥，未逐一列出`)
     }
     const scan = plan.scanSkipped ?? {}
-    if ((scan.sampled ?? 0) > 0) {
-      const sizeText = `${Math.round(scanLimits.fullBytes / (1024 * 1024))} MiB`
-      const sampleText = `${Math.round((scanLimits.sampleBytes ?? SCAN_DEFAULTS.sampleBytes) / (1024 * 1024))} MiB`
-      warnings.push(`工作区 ${workspace.path}：${scan.sampled} 个文件超过 ${sizeText}，只抽了首尾各 ${sampleText}（间隔里的密钥可能漏）`)
+    if ((scan.large ?? 0) > 0) {
+      const sizeText = `${Math.round(scanLimits.fileBytes / 1024)} KiB`
+      warnings.push(`工作区 ${workspace.path}：${scan.large} 个文件超过 ${sizeText}，未做内容扫描（只扫 ${sizeText} 以下的文本文件）`)
     }
     if ((scan.files ?? 0) + (scan.budget ?? 0) > 0) {
       warnings.push(`工作区 ${workspace.path}：另有 ${(scan.files ?? 0) + (scan.budget ?? 0)} 个文件因扫描数量/读取总量上限未扫描`)
@@ -888,8 +890,9 @@ function exportWorkspaces({ dshHome, layout, job, staging, options, manifest, se
       problemSkips: workspaceProblems,
       sensitive: plan.sensitive.length,
       contentWarnings: plan.contentWarningTotal,
+      contentScan: scanSecrets ? 'on' : 'off',
       contentScanned: plan.scanned,
-      contentSampled: plan.scanSkipped?.sampled ?? 0,
+      contentSkippedLarge: plan.scanSkipped?.large ?? 0,
       contentUnscanned: (plan.scanSkipped?.files ?? 0) + (plan.scanSkipped?.budget ?? 0),
     })
   }
@@ -2371,6 +2374,9 @@ function printHuman(command, result) {
         const skipped = item.skippedTotal > 0 ? `，跳过 ${item.skippedTotal} 项` : ''
         console.log(`    ${item.key} ${item.path}（${item.files} 文件，${human(item.bytes)}${skipped}）`)
       }
+      if (value.workspaces.every((item) => item.contentScan === 'off')) {
+        console.log('  内容扫描：关闭（只按文件名规则；加 --scan 可扫描文本内容）')
+      }
     }
     if (value.plugins?.length) {
       console.log(`  插件：${value.plugins.length} 个，${value.pluginFiles} 文件 ${human(value.pluginBytes)}`)
@@ -2505,7 +2511,7 @@ async function main() {
          [--settings default|none|ui,agents,workspace,companion] [--workspace-exclude <glob,...>]
          [--workspace-max-file <MB>] [--workspace-max-files <n>] [--workspace-max-bytes <GB>]
          [--include-node-modules] [--include-sensitive] [--allow-oversize]
-         [--no-scan] [--scan-max-files <n>] [--scan-max-file-size <MB>] [--scan-budget <MB>]
+         [--scan] [--scan-max-files <n>] [--scan-max-file-size <KiB>] [--scan-budget <MiB>]
          [--out <目录>] [--no-mirror] [--include-no-cwd] [--json]
   export-session <sessionId> [--out <目录>] [--json]
   import <归档> [--force] [--json]
