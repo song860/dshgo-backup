@@ -193,6 +193,9 @@ registered.panels.backup.actions.closeSettings()
 assert.equal(/\bdone\b|\bfailed\b/.test(viewText), false, 'view leaks raw phase: ' + viewText.slice(0, 200))
 // status line reports the finished backup in Chinese
 assert.ok(viewText.includes('完成'), 'status should say 完成')
+// ... exactly once: the next render drops it instead of keeping a banner
+const viewAgain = JSON.stringify(registered.panels.backup.view({}, { locale: 'zh-CN' }))
+assert.equal(viewAgain.includes('完成'), false, 'a finished status is painted once, then cleared')
 // list rows use short local time, not the UTC ISO stamp
 assert.ok(/\d{2}-\d{2} \d{2}:\d{2}/.test(viewText), 'row title should be local time')
 const archiveRows = view2.children.find((node) => node.type === 'list').items
@@ -246,7 +249,8 @@ const opened = registered.panels.backup.actions.openNote()
 assert.equal(opened.refresh, true)
 const noteViewJson = JSON.stringify(registered.panels.backup.view({}, { locale: 'zh-CN' }))
 assert.ok(noteViewJson.includes('恢复说明'), 'note view renders the note')
-assert.ok(noteViewJson.includes('dsh plugin --profile web add'), 'note keeps the reinstall steps')
+assert.ok(noteViewJson.includes('装回插件'), 'note keeps the reinstall steps')
+assert.ok(noteViewJson.includes('复制完整说明'), 'the full note is one tap away')
 const copied = registered.panels.backup.actions.copyNote()
 assert.ok(typeof copied.copy === 'string' && copied.copy.includes('恢复说明'), 'copy carries the note text')
 registered.panels.backup.actions.closeNote()
@@ -394,6 +398,28 @@ assert.equal(staleView.includes('进行中'), false, 'dead job must not claim to
 assert.ok(staleView.includes('进程已退出'), 'dead job is reported as interrupted')
 const staleStatus = JSON.parse(readFileSync(join(HOME, 'dsh-go-backup', 'jobs', staleJob, 'status.json'), 'utf8'))
 assert.equal(staleStatus.state, 'failed', 'status file repaired on disk too')
+rmSync(join(HOME, 'dsh-go-backup', 'jobs', staleJob), { recursive: true, force: true })
+
+// a job whose process is alive keeps its progress line on screen
+const liveJob = '20991231-235957-export-live'
+mkdirSync(join(HOME, 'dsh-go-backup', 'jobs', liveJob), { recursive: true })
+writeFileSync(join(HOME, 'dsh-go-backup', 'jobs', liveJob, 'status.json'), JSON.stringify({
+  id: liveJob,
+  kind: 'export',
+  label: '备份会话',
+  state: 'running',
+  phase: 'sessions',
+  progress: 40,
+  startedAt: new Date().toISOString(),
+  updatedAt: new Date().toISOString(),
+  pid: process.pid,
+  result: null,
+  error: null,
+}))
+const liveView = JSON.stringify(panelView())
+assert.ok(liveView.includes('进行中'), 'a live job shows it is running')
+assert.ok(liveView.includes('40%'), 'a live job shows progress')
+rmSync(join(HOME, 'dsh-go-backup', 'jobs', liveJob), { recursive: true, force: true })
 
 // --- plugin restore entry (phase H) ----------------------------------------
 // A fake `dsh` on PATH: the CLI shells out to `dsh plugin add`, and the smoke
