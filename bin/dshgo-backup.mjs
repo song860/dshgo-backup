@@ -851,6 +851,13 @@ function exportWorkspaces({ dshHome, layout, job, staging, options, manifest, se
     if (plan.contentWarningTotal > plan.contentWarnings.length) {
       warnings.push(`还有 ${plan.contentWarningTotal - plan.contentWarnings.length} 个文件疑似含密钥，未逐一列出`)
     }
+    const scan = plan.scanSkipped ?? {}
+    if ((scan.oversize ?? 0) > 0) {
+      warnings.push(`工作区 ${workspace.path}：${scan.oversize} 个文件超过 4 MiB，未做内容扫描（文件名规则仍然生效）`)
+    }
+    if ((scan.files ?? 0) + (scan.budget ?? 0) > 0) {
+      warnings.push(`工作区 ${workspace.path}：另有 ${(scan.files ?? 0) + (scan.budget ?? 0)} 个文件因扫描数量/读取总量上限未扫描`)
+    }
     manifest.workspaces.push({
       key,
       originalPath: workspace.path,
@@ -870,6 +877,9 @@ function exportWorkspaces({ dshHome, layout, job, staging, options, manifest, se
       problemSkips: workspaceProblems,
       sensitive: plan.sensitive.length,
       contentWarnings: plan.contentWarningTotal,
+      contentScanned: plan.scanned,
+      contentSampled: plan.scanSkipped?.sampled ?? 0,
+      contentOversize: plan.scanSkipped?.oversize ?? 0,
     })
   }
   return { results, problemSkips }

@@ -44,7 +44,9 @@
   `$DSH_HOME/dsh-go-backup/panel.json`，只有四个 kind 名，不进归档、不共享。
 - 工作区备份是**选择性**的：文件名命中 `.env`、`*.pem`、`*.key`、`id_rsa*`、`*.p12`、`*credential*`、`*token*`
   的文件默认不打包（`.env.example/.sample/.template` 例外），要显式 `--include-sensitive` 才包含；
-  内容命中（`sk-`、`Bearer`、`token=`、高熵串）只告警、不排除。工作区里的 `.git/` 默认打包，
+  内容命中（`sk-`、`Bearer`、`token=`、高熵串）只告警、不排除；扫描是抽样式的（≤1 MiB 全文，
+  1–4 MiB 首/中/尾各 64 KiB，>4 MiB 不读；每工作区最多 10000 个文件、读取总量 64 MiB），
+  没覆盖到的文件会在导出报告里计数，不静默省略。工作区里的 `.git/` 默认打包，
   如果历史里曾有密钥，它是随源码一起进去的。
 
 ## 已知的加固点
