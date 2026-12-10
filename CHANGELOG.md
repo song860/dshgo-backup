@@ -1,5 +1,38 @@
 # 变更记录
 
+## 0.1.22 — 2026-12-10
+
+- 新增：`export --with plugins` 备份**原生插件**。只备 profile（`profiles/<profile>/package.json` 的
+  `dependencies` / `dsh.profile.bundles`）登记过、`package.json` 带 `dshGo`、且非官方
+  （`@deepseek-ai/*`、`dsh-go-bridge`）的插件；`dsh-go/plugins/` 下未登记的旧副本只在报告里列名字，
+  不打包（避免装回去出现两个同名面板）。
+- 来源分两类：本地源码（依赖值 `link:`/`file:`，或源码在 `dsh-go/plugins/`）整目录进包；
+  npm 安装（版本/区间）只记 `name@version`，不打包文件，恢复时由 `dsh plugin add` 联网安装。
+  本地源码默认排除 `node_modules`、`test/`、`.git/`、`tmp/`、缓存与 `*.log`；
+  `--include-node-modules` 可把依赖树一起打包。
+- 可恢复性预检（依据阶段 0 的 S2 实测）：`dsh.bundle.patch` 指向的补丁文件与 `main` 入口必须在包内。
+  缺失时源码仍会打包（保住数据），但 manifest 记 `restorable: false` + `problem`，任务 `partial`，
+  恢复流程会跳过——`dsh plugin add` 对这类包会装成普通依赖（同名替换还会把它踢出 bundles），仍然退出 0。
+- 去重：同一份备份里两个插件贡献相同的 `panels` / `session.actions` id 时，只保留先登记的那个并告警；
+  `dsh-go/plugins/` 的未登记副本与已备份插件贡献相同 id 时也会点名。
+- manifest：`plugins` 条目新增 `kind`（`local`/`npm`）、`registered`（profiles/bundles/dependency）、
+  `contributes`（panels/sessionActions）、`dependencies`、`restorable`、`problem`、`sourcePath`（仅本地）；
+  `assertPlugins` 对新增字段做结构校验。sidecar 摘要仍是 `{name, version}`，`contains.plugins` 计数照旧。
+- 命令行：`--with` 接受 `plugins`；`info` 输出现可发现的原生插件数与包名；`verify` 输出插件数；
+  `export` 结果新增 `plugins` / `pluginFiles` / `pluginBytes`，索引条目新增 `plugins` 计数；
+  新增任务阶段 `scan-plugin`、`copy-plugin`。
+- 修复：`staging` 在本次导出没有产生任何文件时（例如只备份插件、而所有插件都是 npm 安装）不会被创建，
+  导致后续 manifest 遍历失败（ENOENT）；现在开跑就创建。
+- 测试：合成测试 112 → **124 项全过**，`panel-smoke` 通过。新增 12 项：本地插件整包与元数据、
+  未登记残留与面板 id 冲突、npm 安装只记版本、官方/非原生排除、缺补丁标不可恢复、
+  两个插件同 id 去重、`--with` 可选性与组合、`--include-node-modules`、包名→安全目录名、
+  拷贝计划（包外符号链接、coverage、执行位）、`info` 计数、插件与工作区共用一个归档；
+  v2 畸形 manifest 用例补了 8 条插件字段。
+- 真机数据（只读源码 + 临时 `DSH_HOME`，未写 `/sdcard`）：真实 `profiles` 与 `dsh-go/plugins` →
+  0.34 s、2 个插件（备份插件 22 文件 / 本地记忆 4 文件）、残留 `local-dshgo-backup` 按未登记报出；
+  再叠加真实 197 会话 + 2 个工作区 → 6.74 s、62.6 MB、725 文件，`verify` 通过（插件 2 个）。
+  归档内无 `.git/`、`test/`、`node_modules`、`*.log` 成员；临时目录已清理。
+
 ## 0.1.21 — 2026-12-10
 
 - 新增：工作区登记 `storages/workspace.json` 纳入默认导出（设置项 `workspace`），恢复时**按 id 合并**而不是整体替换：

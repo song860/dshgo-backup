@@ -118,6 +118,33 @@ node bin/dshgo-backup.mjs export --with workspace --workspace /root/workspace,/r
 - **恢复**（0.1.20 起）：`restore <归档> --workspace all` 把工作区写回磁盘，规则见下一节
   「恢复工作区文件」。`--all` 表示工作区 → 会话 → 默认设置一次做完。
 
+## 备份原生插件
+
+插件源码也不在默认备份里，要显式开启：
+
+```sh
+node bin/dshgo-backup.mjs export --with plugins                     # 只要插件
+node bin/dshgo-backup.mjs export --with sessions,workspace,plugins  # 会话 + 设置 + 工作区 + 插件
+```
+
+- **只备登记过的原生插件**：`profiles/<profile>/package.json` 的 `dependencies` 与
+  `dsh.profile.bundles` 里登记、`package.json` 带 `dshGo` 字段、且不是官方包
+  （`@deepseek-ai/*`、`dsh-go-bridge`）。`dsh-go/plugins/` 下没登记的旧副本会在报告里列出名字，
+  但不会打包——它们常和已装插件抢同一个面板 id。
+- **两种来源**：
+  - 本地源码（依赖值是 `link:` / `file:`，或源码就在 `dsh-go/plugins/`）：整个目录进包；
+  - npm 安装（依赖值是版本/区间）：只记 `name@version`，不打包文件，恢复时联网装。
+- **本地源码的排除**：`node_modules`、`test/`、`.git/`、`tmp/`、缓存目录、`*.log`。
+  `--include-node-modules` 可把依赖树也带进去（通常没必要，恢复时本来就会装）。
+- **可恢复性预检**（S2）：`dsh.bundle.patch` 指向的补丁文件、`main` 入口必须在包内。
+  缺了也会打包（保住数据），但 manifest 里标 `restorable: false` 并写原因、任务记 `partial`，
+  恢复流程会跳过这类插件。
+- **去重**：同一份备份里两个插件贡献了相同的 `panels` / `session.actions` id 时，
+  只留先登记的那个并告警。
+- **归档里长什么样**：`plugins/<safeName>/…`（`@song860/dshgo-backup` → `song860-dshgo-backup`），
+  manifest 的 `plugins` 记包名、版本、`engines.dsh`、来源、注册信息、贡献 id、依赖清单和可恢复标记。
+- **恢复**还没做：阶段 H（0.1.23）实现 `restore --plugins` 与面板入口；本版本只导出。
+
 ## 恢复工作区文件
 
 工作区**不在默认恢复范围里**，要显式指定（和会话一样，恢复是写盘操作）：
@@ -278,7 +305,7 @@ node bin/dshgo-backup.mjs restore <归档> --settings ui,agents,profile-patch,mc
 
 ```sh
 node bin/dshgo-backup.mjs info
-node bin/dshgo-backup.mjs export [--with sessions,settings,workspace] [--workspace all|current|<路径,...>]
+node bin/dshgo-backup.mjs export [--with sessions,settings,workspace,plugins] [--workspace all|current|<路径,...>]
       [--settings default|none|ui,agents,workspace,companion] [--workspace-exclude <glob,...>]
       [--workspace-max-file <MB>] [--workspace-max-files <n>] [--workspace-max-bytes <GB>]
       [--include-node-modules] [--include-sensitive] [--allow-oversize] [--out <目录>]
@@ -301,9 +328,12 @@ node bin/dshgo-backup.mjs status [jobId]
 ## 已知限制
 
 - 附件不备份：恢复后历史图片/文件可能不显示。
-- 工作区导出（`--with workspace`）与恢复（`--workspace`）都只在 CLI 里；面板的范围勾选和恢复工作区入口在阶段 I
-  （当前面板的「立即备份」仍只备会话+设置，整包恢复也不会动工作区文件）。
+- 工作区导出（`--with workspace`）与恢复（`--workspace`）、插件导出（`--with plugins`）都只在 CLI 里；
+  面板的范围勾选、恢复工作区与恢复插件入口在阶段 I（当前面板的「立即备份」仍只备会话+设置，
+  整包恢复也不会动工作区文件或插件）。
 - 工作区默认排除 `node_modules` 与缓存目录；需要时用 `--include-node-modules` 等参数重新导出。
+- 插件恢复（`restore --plugins`）在 0.1.23 才实现：本版本只导出，manifest 里 `restorable: false` 的插件
+  （缺补丁/入口）恢复时会被跳过。
 - 工作区内容扫描只覆盖 ≤256 KiB 的常见文本文件（最多 2000 个），大文件或二进制里的密钥不会告警。
 - 设置恢复后需要重启引擎（引擎侧）或重启 App（界面）；设置可以单独恢复（面板两行入口或 `--settings-only`）。
 - 伙伴状态（`companion/state.json`）默认导出但不默认恢复：面板两行入口暂时没有它，要用

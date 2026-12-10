@@ -14,6 +14,7 @@ import { MAX_BUFFER, MAX_ENTRIES, archiveRootsFor, verifyArchiveShape } from '..
 import { ALLOWED_PREFIXES, ARCHIVE_ROOTS, MAX_MANIFEST_BYTES, assertManifest, createManifest, finalizeManifest, isAllowedPath, prefixesForVersion, rootsForVersion, serializeManifest } from '../lib/core/manifest.mjs'
 import { rebuildIndex, scanArchiveDir, sidecarSummary } from '../lib/core/report.mjs'
 import { WORKSPACE_MAX_BYTES, WORKSPACE_MAX_FILES, checkEntryBudget, checkWorkspaceLimits, collectWorkspaceFiles, discoverWorkspaces, matchesSensitiveName, placeWorkspace, planWorkspaceTarget, restorableWorkspaceTarget, restoreWorkspaceFiles, selectWorkspacesForRestore, spaceNeeds } from '../lib/core/workspace.mjs'
+import { allocateSafeName, collectPluginFiles, pluginBundleProblem, safePluginName } from '../lib/core/plugins.mjs'
 
 const CLI = new URL('../bin/dshgo-backup.mjs', import.meta.url).pathname
 const SOURCE_PLUGIN = fileURLToPath(new URL('..', import.meta.url))
@@ -135,6 +136,59 @@ function writeProfile(home, name, { source, symlink = true }) {
     symlinkSync(source, link, 'dir')
   }
   return profile
+}
+
+/**
+ * A native dsh-go plugin package: a `dshGo` contribution block plus a bundle
+ * patch, which is what `dsh plugin add` needs to actually load it (S2).
+ */
+function makeNativePlugin(dir, {
+  name,
+  version = '0.1.0',
+  panels = [],
+  sessionActions = [],
+  patch = './cordis.patch.yml',
+  writePatch = true,
+  dependencies,
+} = {}) {
+  rmSync(dir, { recursive: true, force: true })
+  mkdirSync(join(dir, 'lib'), { recursive: true })
+  const pkg = {
+    name,
+    version,
+    private: true,
+    type: 'module',
+    main: 'lib/index.js',
+    dsh: { bundle: { patch } },
+    engines: { dsh: '>=0.2.1-rc.2 <0.3.0-0', node: '>=22.15.0' },
+    dshGo: {
+      v: 1,
+      title: { zh: name, en: name },
+      icon: 'archive',
+      contributes: {
+        panels: panels.map((id) => ({ id, title: id, icon: 'archive', placement: ['features'] })),
+        'session.actions': sessionActions.map((id) => ({ id, label: id, icon: 'download' })),
+      },
+    },
+  }
+  if (dependencies !== undefined) pkg.dependencies = dependencies
+  writeFileSync(join(dir, 'package.json'), JSON.stringify(pkg, null, 2))
+  writeFileSync(join(dir, 'lib', 'index.js'), `export const name = ${JSON.stringify(name)}\n`)
+  if (writePatch) writeFileSync(join(dir, 'cordis.patch.yml'), 'patch: "1.0.0"\n')
+  return dir
+}
+
+/** A profile package.json with several registrations (no node_modules needed). */
+function writePluginProfile(home, profile, { dependencies = {}, bundles = [] }) {
+  const dir = join(home, 'profiles', profile)
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({
+    name: `dsh-profile-${profile}`,
+    private: true,
+    dsh: { profile: { bundles } },
+    dependencies,
+  }, null, 2))
+  return dir
 }
 
 function walkFiles(dir, prefix = '') {
@@ -1165,6 +1219,14 @@ test('v2 manifest rejects malformed workspace and plugin metadata', () => {
     ['plugin file directly under the root', (m) => {
       m.files.push({ path: 'plugins/song860-demo', bytes: 1, sha256: 'c'.repeat(64) })
     }, /路径非法/],
+    ['plugin kind is unknown', (m) => { m.plugins[0].kind = 'zip' }, /kind/],
+    ['plugin restorable is not a boolean', (m) => { m.plugins[0].restorable = 'yes' }, /restorable/],
+    ['plugin problem is not a string', (m) => { m.plugins[0].problem = 1 }, /problem/],
+    ['plugin contributes is not an object', (m) => { m.plugins[0].contributes = [] }, /contributes/],
+    ['plugin contributes id is not a string', (m) => { m.plugins[0].contributes = { panels: [1] } }, /contributes/],
+    ['plugin dependencies is not a string map', (m) => { m.plugins[0].dependencies = { dep: 1 } }, /dependencies/],
+    ['plugin registered profiles is not a list', (m) => { m.plugins[0].registered = { profiles: 'web' } }, /registered/],
+    ['plugin sourcePath is not a string', (m) => { m.plugins[0].sourcePath = 1 }, /sourcePath/],
     ['exec marker is not a boolean', (m) => { m.files[0].x = 'yes' }, /执行位/],
     ['tuple exec marker is not a boolean', (m) => { m.files[0] = ['workspace/w1/run.sh', 5, 'a'.repeat(64), 'yes'] }, /执行位/],
     ['unknown archive version', (m) => { m.formatVersion = 3 }, /不支持的归档版本/],
@@ -1532,7 +1594,7 @@ test('a 1.5 GB sparse file is skipped by the default single-file limit', () => {
   assert.ok(tarMembers(kept.result.archive).includes('workspace/w1/2mb.bin'))
 })
 
-test('--with validates values, conflicts and unimplemented kinds', () => {
+test('--with validates values and conflicts', () => {
   const home = freshHome('withhome')
   const bad = cliFail(['export', '--with', 'session', '--no-mirror'], home)
   assert.ok(bad !== null)
@@ -1540,9 +1602,11 @@ test('--with validates values, conflicts and unimplemented kinds', () => {
   const conflict = cliFail(['export', '--with', 'sessions', '--workspace', '/tmp', '--no-mirror'], home)
   assert.ok(conflict !== null)
   assert.match(conflict.error, /workspace/)
-  const plugins = cliFail(['export', '--with', 'plugins', '--no-mirror'], home)
-  assert.ok(plugins !== null)
-  assert.match(plugins.error, /插件/)
+  // a bare home has nothing to back up: asking for plugins is allowed, but says so
+  const plugins = cli(['export', '--with', 'plugins', '--no-mirror'], home)
+  assert.equal(plugins.ok, true)
+  assert.equal(plugins.result.plugins.length, 0)
+  assert.ok(plugins.result.warnings.some((line) => line.includes('没有可备份的原生插件')))
   // no workspace was discovered in a bare home: asking for one must say so
   const bare = join(ROOT, 'ws-none-home')
   rmSync(bare, { recursive: true, force: true })
@@ -2153,6 +2217,279 @@ test('the companion state round-trips and the old file lands in rollback', () =>
   assert.equal(JSON.parse(readFileSync(saved, 'utf8')).state.valence, 0.9)
   cli(['rollback', res.result.report.restoreId], home)
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).state.valence, 0.9)
+})
+
+// --- plugin backup (phase G) ------------------------------------------------
+
+test('export --with plugins bundles registered local plugins and records metadata', () => {
+  const home = freshHome('plug-basic')
+  const src = join(ROOT, 'plug-basic-src')
+  makeNativePlugin(src, { name: 'local-thing', version: '1.2.3', panels: ['thing'], sessionActions: ['thing-run'] })
+  // extra source, an executable helper and dev noise the bundle must skip
+  writeFileSync(join(src, 'notes.md'), '# notes\n')
+  mkdirSync(join(src, 'bin'), { recursive: true })
+  writeFileSync(join(src, 'bin', 'tool.mjs'), '#!/usr/bin/env node\n')
+  chmodSync(join(src, 'bin', 'tool.mjs'), 0o755)
+  mkdirSync(join(src, 'test'), { recursive: true })
+  writeFileSync(join(src, 'test', 'thing.test.mjs'), 'test\n')
+  mkdirSync(join(src, '.git'), { recursive: true })
+  writeFileSync(join(src, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+  writeFileSync(join(src, 'debug.log'), 'noise\n')
+  mkdirSync(join(src, 'node_modules', 'dep'), { recursive: true })
+  writeFileSync(join(src, 'node_modules', 'dep', 'index.js'), 'x\n')
+  writePluginProfile(home, 'web', {
+    dependencies: { 'local-thing': `link:${src}` },
+    bundles: ['local-thing'],
+  })
+
+  const res = cli(['export', '--with', 'plugins', '--no-mirror'], home)
+  assert.equal(res.ok, true)
+  assert.equal(res.result.sessions, 0)
+  assert.equal(res.result.plugins.length, 1)
+  const row = res.result.plugins[0]
+  assert.equal(row.name, 'local-thing')
+  assert.equal(row.safeName, 'local-thing')
+  assert.equal(row.kind, 'local')
+  assert.equal(row.version, '1.2.3')
+  assert.equal(row.restorable, true)
+  // package.json, lib/index.js, cordis.patch.yml, notes.md, bin/tool.mjs
+  assert.equal(row.files, 5)
+  assert.equal(res.result.pluginFiles, 5)
+
+  const manifest = archiveManifest(res.result.archive)
+  assert.equal(manifest.plugins.length, 1)
+  const entry = manifest.plugins[0]
+  assert.equal(entry.kind, 'local')
+  assert.equal(entry.source, `link:${src}`)
+  assert.equal(entry.sourcePath, src)
+  assert.deepEqual(entry.registered, { profiles: ['web'], bundles: true, dependency: `link:${src}` })
+  assert.deepEqual(entry.contributes, { panels: ['thing'], sessionActions: ['thing-run'] })
+  assert.equal(entry.engines.dsh, '>=0.2.1-rc.2 <0.3.0-0')
+  assert.equal(manifest.contains.plugins, 1)
+
+  const members = tarMembers(res.result.archive)
+  for (const name of [
+    'plugins/local-thing/package.json',
+    'plugins/local-thing/cordis.patch.yml',
+    'plugins/local-thing/lib/index.js',
+    'plugins/local-thing/notes.md',
+    'plugins/local-thing/bin/tool.mjs',
+  ]) {
+    assert.ok(members.includes(name), `missing ${name}`)
+  }
+  assert.equal(members.some((name) => name.includes('/test/')), false, 'test/ is dev-only')
+  assert.equal(members.some((name) => name.includes('/.git/')), false, '.git is dev-only')
+  assert.equal(members.includes('plugins/local-thing/debug.log'), false, 'logs are dev-only')
+  assert.equal(members.some((name) => name.includes('/node_modules/')), false, 'node_modules is not bundled by default')
+
+  // exec bit travels in the manifest; the archive verifies on its own
+  const tool = manifest.files.find((file) => file[0] === 'plugins/local-thing/bin/tool.mjs')
+  assert.equal(tool[3], true)
+  const verified = cli(['verify', res.result.archive], home)
+  assert.equal(verified.result.plugins, 1)
+})
+
+test('unregistered plugin directories are reported but never packed', () => {
+  const home = freshHome('plug-residue')
+  const src = join(ROOT, 'plug-residue-src')
+  makeNativePlugin(src, { name: 'local-current', version: '2.0.0', panels: ['current'] })
+  writePluginProfile(home, 'web', { dependencies: { 'local-current': `link:${src}` }, bundles: ['local-current'] })
+
+  // the 0.1.7-style leftover: a native plugin under dsh-go/plugins that no
+  // profile registers, contributing the same panel id as the registered one
+  const stale = join(home, 'dsh-go', 'plugins', 'local-stale')
+  makeNativePlugin(stale, { name: 'local-stale', version: '0.0.1', panels: ['current'], sessionActions: ['stale-run'] })
+
+  const res = cli(['export', '--with', 'plugins', '--no-mirror'], home)
+  assert.equal(res.result.plugins.length, 1)
+  assert.equal(res.result.plugins[0].name, 'local-current')
+  const members = tarMembers(res.result.archive)
+  assert.equal(members.some((name) => name.includes('local-stale')), false)
+  assert.ok(res.result.warnings.some((line) => line.includes('未登记')), 'the residue is reported')
+  assert.ok(res.result.warnings.some((line) => line.includes('panel:current')), 'the id clash is named')
+})
+
+test('an npm-installed plugin is recorded without its files', () => {
+  const home = freshHome('plug-npm')
+  const profile = writePluginProfile(home, 'web', {
+    dependencies: { 'npm-thing': '^1.4.0' },
+    bundles: ['npm-thing'],
+  })
+  // pnpm links the store into node_modules; a plain directory is the same shape
+  makeNativePlugin(join(profile, 'node_modules', 'npm-thing'), {
+    name: 'npm-thing', version: '1.4.2', panels: ['npm'],
+  })
+
+  const res = cli(['export', '--with', 'plugins', '--no-mirror'], home)
+  const row = res.result.plugins[0]
+  assert.equal(row.kind, 'npm')
+  assert.equal(row.version, '1.4.2')
+  assert.equal(row.files, 0)
+  const entry = archiveManifest(res.result.archive).plugins[0]
+  assert.equal(entry.source, 'npm:npm-thing@1.4.2')
+  assert.equal(entry.registered.dependency, '^1.4.0')
+  assert.equal(tarMembers(res.result.archive).some((name) => name.startsWith('plugins/npm-thing/')), false)
+  assert.ok(res.result.warnings.some((line) => line.includes('联网')), 'the network need is stated')
+})
+
+test('official bundles and packages without dshGo are never backed up', () => {
+  const home = freshHome('plug-skip')
+  // even with a dshGo block, an official package is out of scope (reinstallable)
+  const official = join(ROOT, 'plug-official-src')
+  makeNativePlugin(official, { name: '@deepseek-ai/dsh-base', version: '9.9.9', panels: ['official'] })
+  const cordis = join(ROOT, 'plug-cordis-src')
+  rmSync(cordis, { recursive: true, force: true })
+  mkdirSync(cordis, { recursive: true })
+  writeFileSync(join(cordis, 'package.json'), JSON.stringify({
+    name: '@local/dsh-preset-x', version: '1.0.0', dsh: { bundle: { patch: './cordis.patch.yml' } },
+  }))
+  writeFileSync(join(cordis, 'cordis.patch.yml'), 'patch: x\n')
+  writePluginProfile(home, 'web', {
+    dependencies: {
+      '@deepseek-ai/dsh-base': `link:${official}`,
+      '@local/dsh-preset-x': `link:${cordis}`,
+    },
+    bundles: ['@deepseek-ai/dsh-base', '@local/dsh-preset-x'],
+  })
+
+  const res = cli(['export', '--with', 'plugins', '--no-mirror'], home)
+  assert.equal(res.ok, true)
+  assert.equal(res.result.plugins.length, 0)
+  assert.ok(res.result.warnings.some((line) => line.includes('没有可备份的原生插件')))
+  assert.equal(tarMembers(res.result.archive).some((name) => name.startsWith('plugins/')), false)
+})
+
+test('a plugin missing its bundle patch is packed but marked unrestorable', () => {
+  const home = freshHome('plug-nopatch')
+  const src = join(ROOT, 'plug-nopatch-src')
+  makeNativePlugin(src, { name: 'local-broken', writePatch: false, panels: ['broken'] })
+  writePluginProfile(home, 'web', { dependencies: { 'local-broken': `link:${src}` }, bundles: ['local-broken'] })
+
+  const res = cli(['export', '--with', 'plugins', '--no-mirror'], home)
+  const row = res.result.plugins[0]
+  assert.equal(row.restorable, false)
+  assert.match(row.problem, /补丁/)
+  const entry = archiveManifest(res.result.archive).plugins[0]
+  assert.equal(entry.restorable, false)
+  assert.ok(tarMembers(res.result.archive).includes('plugins/local-broken/package.json'), 'source is still preserved')
+  assert.ok(res.result.warnings.some((line) => line.includes('不可直接恢复')))
+  assert.equal(cli(['status'], home).result.status.state, 'partial')
+
+  // the same check is available without the CLI, for the panel and restore
+  const pkg = JSON.parse(readFileSync(join(src, 'package.json'), 'utf8'))
+  assert.match(pluginBundleProblem(pkg, src), /补丁/)
+  assert.match(pluginBundleProblem({ name: 'x', version: '1.0.0' }, src), /dsh\.bundle/)
+})
+
+test('plugins contributing the same panel id are deduplicated with a warning', () => {
+  const home = freshHome('plug-dupe')
+  const a = join(ROOT, 'plug-dupe-a')
+  const b = join(ROOT, 'plug-dupe-b')
+  makeNativePlugin(a, { name: 'aaa-plugin', panels: ['backup'], sessionActions: ['export-session'] })
+  makeNativePlugin(b, { name: 'zzz-plugin', panels: ['backup'], sessionActions: ['export-session'] })
+  writePluginProfile(home, 'web', {
+    dependencies: { 'aaa-plugin': `link:${a}`, 'zzz-plugin': `link:${b}` },
+    bundles: ['aaa-plugin', 'zzz-plugin'],
+  })
+
+  const res = cli(['export', '--with', 'plugins', '--no-mirror'], home)
+  assert.deepEqual(res.result.plugins.map((row) => row.name), ['aaa-plugin'])
+  assert.ok(res.result.warnings.some((line) => line.includes('zzz-plugin') && line.includes('panel:backup')))
+  assert.equal(tarMembers(res.result.archive).some((name) => name.includes('zzz-plugin')), false)
+})
+
+test('--with plugins is opt-in and can be combined with sessions', () => {
+  const home = freshHome('plug-scope')
+  const src = join(ROOT, 'plug-scope-src')
+  makeNativePlugin(src, { name: 'local-scope', panels: ['scope'] })
+  writePluginProfile(home, 'web', { dependencies: { 'local-scope': `link:${src}` }, bundles: ['local-scope'] })
+
+  const sessionsOnly = cli(['export', '--with', 'sessions', '--no-mirror'], home)
+  assert.equal(archiveManifest(sessionsOnly.result.archive).plugins.length, 0)
+  assert.equal(tarMembers(sessionsOnly.result.archive).some((name) => name.startsWith('plugins/')), false)
+
+  const both = cli(['export', '--with', 'sessions,plugins', '--settings', 'none', '--no-mirror'], home)
+  assert.equal(both.result.sessions, 1)
+  assert.equal(both.result.plugins.length, 1)
+  const members = tarMembers(both.result.archive)
+  assert.ok(members.some((name) => name.startsWith('sessions/')))
+  assert.ok(members.includes('plugins/local-scope/package.json'))
+
+  const pluginsOnly = cli(['export', '--with', 'plugins', '--no-mirror'], home)
+  assert.equal(pluginsOnly.result.sessions, 0)
+  assert.equal(tarMembers(pluginsOnly.result.archive).some((name) => name.startsWith('sessions/')), false)
+})
+
+test('plugins and workspaces share one archive and one entry budget', () => {
+  const dir = makeWorkspace('plug-ws')
+  const home = workspaceHome('plug-ws-home', [dir])
+  const src = join(ROOT, 'plug-ws-src')
+  makeNativePlugin(src, { name: 'local-ws', panels: ['ws'] })
+  writePluginProfile(home, 'web', { dependencies: { 'local-ws': `link:${src}` }, bundles: ['local-ws'] })
+
+  const res = cli(['export', '--with', 'workspace,plugins', '--settings', 'none', '--no-mirror'], home)
+  const members = tarMembers(res.result.archive)
+  assert.ok(members.some((name) => name.startsWith('workspace/w1/')))
+  assert.ok(members.includes('plugins/local-ws/package.json'))
+  assert.equal(archiveManifest(res.result.archive).plugins.length, 1)
+  assert.equal(cli(['verify', res.result.archive], home).result.plugins, 1)
+})
+
+test('--include-node-modules opts a plugin dependency tree back in', () => {
+  const home = freshHome('plug-nm')
+  const src = join(ROOT, 'plug-nm-src')
+  makeNativePlugin(src, { name: 'local-nm', panels: ['nm'], dependencies: { leftpad: '^1.0.0' } })
+  mkdirSync(join(src, 'node_modules', 'leftpad'), { recursive: true })
+  writeFileSync(join(src, 'node_modules', 'leftpad', 'index.js'), 'module.exports = 1\n')
+  writePluginProfile(home, 'web', { dependencies: { 'local-nm': `link:${src}` }, bundles: ['local-nm'] })
+
+  const thin = cli(['export', '--with', 'plugins', '--no-mirror'], home)
+  assert.equal(tarMembers(thin.result.archive).some((name) => name.includes('node_modules')), false)
+  assert.deepEqual(archiveManifest(thin.result.archive).plugins[0].dependencies, { leftpad: '^1.0.0' })
+
+  const fat = cli(['export', '--with', 'plugins', '--include-node-modules', '--no-mirror'], home)
+  assert.ok(tarMembers(fat.result.archive).includes('plugins/local-nm/node_modules/leftpad/index.js'))
+})
+
+test('plugin package names map to safe, unique archive directories', () => {
+  assert.equal(safePluginName('@song860/dshgo-backup'), 'song860-dshgo-backup')
+  assert.equal(safePluginName('local-agentmemory'), 'local-agentmemory')
+  assert.equal(safePluginName('../evil'), 'evil')
+  assert.equal(safePluginName('@a/b'), 'a-b')
+  assert.equal(safePluginName(''), null)
+  const used = new Set()
+  assert.equal(allocateSafeName('a-b/c', used), 'a-b-c')
+  assert.equal(allocateSafeName('@a/b-c', used), 'a-b-c-2')
+})
+
+test('the plugin staging plan skips dev trees and keeps the exec bit', () => {
+  const src = join(ROOT, 'plug-plan-src')
+  makeNativePlugin(src, { name: 'local-plan', panels: ['plan'] })
+  mkdirSync(join(src, 'bin'), { recursive: true })
+  writeFileSync(join(src, 'bin', 'run.sh'), '#!/bin/sh\n')
+  chmodSync(join(src, 'bin', 'run.sh'), 0o750)
+  mkdirSync(join(src, 'coverage'), { recursive: true })
+  writeFileSync(join(src, 'coverage', 'index.html'), 'x\n')
+  // a symlink inside the package is dereferenced; one escaping it is refused
+  symlinkSync(join(src, 'lib', 'index.js'), join(src, 'lib', 'alias.js'))
+  symlinkSync('/etc/passwd', join(src, 'outside.txt'))
+  const plan = collectPluginFiles(src)
+  const rels = plan.files.map((file) => file.rel)
+  assert.ok(rels.includes('lib/alias.js'), 'an inside symlink is dereferenced')
+  assert.equal(rels.includes('outside.txt'), false, 'an escaping symlink is skipped')
+  assert.equal(rels.includes('coverage/index.html'), false, 'coverage is dev-only')
+  assert.equal(plan.files.find((file) => file.rel === 'bin/run.sh').exec, true)
+  assert.equal(plan.skippedCounts['symlink-outside'], 1)
+})
+
+test('info reports discoverable native plugins', () => {
+  const home = freshHome('plug-info')
+  const src = join(ROOT, 'plug-info-src')
+  makeNativePlugin(src, { name: 'local-info' })
+  writePluginProfile(home, 'web', { dependencies: { 'local-info': `link:${src}` }, bundles: ['local-info'] })
+  const info = cli(['info'], home)
+  assert.equal(info.result.plugins, 1)
+  assert.deepEqual(info.result.pluginNames, ['local-info'])
 })
 
 rmSync(ROOT, { recursive: true, force: true })
