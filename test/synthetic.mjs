@@ -2544,7 +2544,8 @@ function pluginArchiveFixture({ tag, plugin = {}, patchHome = null }) {
   const from = freshHome(`plug-h-from-${tag}`)
   const src = join(ROOT, `plug-h-src-${tag}`)
   makeNativePlugin(src, { name: 'local-thing', version: '1.0.0', panels: [`thing-${tag}`], ...plugin })
-  writePluginProfile(from, 'web', { dependencies: { 'local-thing': `link:${src}` }, bundles: ['local-thing'] })
+  const pluginName = plugin.name ?? 'local-thing'
+  writePluginProfile(from, 'web', { dependencies: { [pluginName]: `link:${src}` }, bundles: [pluginName] })
   // sessions travel too, so a plain restore of the same archive still has work
   const exp = cli(['export', '--with', 'sessions,plugins', '--no-mirror'], from)
   const home = freshHome(`plug-h-to-${tag}`)
@@ -2628,6 +2629,36 @@ test('an unrestorable plugin is skipped with a reason and marks the task partial
   assert.match(row.reason, /不可恢复/)
   assert.equal(stub.calls().length, 0)
   assert.equal(latestStatus(backupLayout(home)).state, 'partial')
+})
+
+test('--plugins auto steps over the backup plugin itself, and says how to install it', () => {
+  const { home, name, exp } = pluginArchiveFixture({
+    tag: 'self',
+    plugin: { name: '@song860/dshgo-backup', version: '0.1.23' },
+  })
+  assert.equal(exp.result.plugins[0].name, '@song860/dshgo-backup')
+  const stub = stubDsh()
+
+  const res = cli(['restore', name, '--plugins', 'auto', '--session', 'none', '--settings', 'none'], home, stub.env)
+  const row = res.result.report.plugins[0]
+  assert.equal(row.action, 'skipped')
+  assert.match(row.reason, /自身/)
+  assert.ok(
+    res.result.report.warnings.some((line) => line.includes('--plugins @song860/dshgo-backup')),
+    'the escape hatch is spelled out',
+  )
+  assert.equal(stub.calls().length, 0, 'auto does not replace the running copy')
+
+  // naming it explicitly is an explicit ask: it installs, and the report warns
+  // that the live copy is being replaced
+  const explicit = cli(
+    ['restore', name, '--plugins', '@song860/dshgo-backup', '--session', 'none', '--settings', 'none'],
+    home,
+    stub.env,
+  )
+  assert.equal(explicit.result.report.plugins[0].action, 'installed')
+  assert.ok(explicit.result.report.warnings.some((line) => line.includes('当前运行的副本会被替换')))
+  assert.equal(stub.calls().length, 1)
 })
 
 test('--plugins rejects names the archive does not have', () => {

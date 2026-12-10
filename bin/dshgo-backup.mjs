@@ -1775,6 +1775,8 @@ function restorePluginSelection({ dshHome, layout, job, manifest, verified, opti
     }
   }
   for (const item of selection.skipped) {
+    // the handler already wrote the actionable line for the self-skip
+    if (item.self === true) continue
     warnings.push(`插件未安装：${item.name}（${item.reason}）`)
   }
   for (const note of selection.notes) warnings.push(note)
@@ -2053,6 +2055,13 @@ async function cmdRestore({ options, positional }) {
         throw new CliError(error.message, 3)
       }
       if ((manifest.plugins ?? []).length === 0) warnings.push('归档里没有插件，--plugins 未安装任何东西')
+      // replacing the copy that is running now is worth a line of its own: `auto`
+      // steps over it, and naming it explicitly overwrites live code
+      if (selection.selected.some((entry) => entry.name === PLUGIN_NAME)) {
+        warnings.push(`正在装回备份插件自身（${PLUGIN_NAME}）：当前运行的副本会被替换，装完需重启引擎`)
+      } else if (selection.skipped.some((entry) => entry.name === PLUGIN_NAME)) {
+        warnings.push(`插件 ${PLUGIN_NAME} 是当前备份插件自身，--plugins auto 已跳过；要装回请显式写 --plugins ${PLUGIN_NAME}`)
+      }
       pluginSkipped = selection.skipped
       const currentDsh = options['dsh-version'] !== undefined ? String(options['dsh-version']) : dshVersion()
       pluginResults = restorePluginSelection({
@@ -2103,7 +2112,8 @@ async function cmdRestore({ options, positional }) {
         ...(settingResults.some((entry) => entry.action === 'restored' && entry.reload === 'engine') ? ['引擎设置需重启引擎生效'] : []),
         ...(settingResults.some((entry) => entry.action === 'restored' && entry.reload === 'app') ? ['界面设置需重启 App 生效'] : []),
         ...(pluginResults.some((entry) => entry.action === 'failed') ? ['部分插件未能安装，失败项的 profile 已回滚'] : []),
-        ...(pluginResults.some((entry) => entry.action === 'installed') ? ['插件需重启引擎才会加载'] : []),
+        // the self-install warning already says the restart is needed
+        ...(pluginResults.some((entry) => entry.action === 'installed' && entry.name !== PLUGIN_NAME) ? ['插件需重启引擎才会加载'] : []),
         '凭据未备份，模型渠道可能需要重新填写 Key',
       ],
     }

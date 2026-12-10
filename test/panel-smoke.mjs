@@ -380,8 +380,14 @@ rmSync(profileDir, { recursive: true, force: true })
 
 // the sidecar has to carry enough for the panel to say "已存在" before anything runs
 const smokeStore = join(process.env.DSHGO_PERSISTENT_DIR, 'backups')
-const smokeTars = readdirSync(smokeStore).filter((name) => name.endsWith('.tar')).sort()
-const smokeSidecar = JSON.parse(readFileSync(join(smokeStore, smokeTars[smokeTars.length - 1].replace(/\.tar$/, '.json')), 'utf8'))
+// three exports can land in the same second, and the collision suffix is not
+// ordered by time: pick the sidecar that actually carries a plugin
+const smokeSidecars = readdirSync(smokeStore)
+  .filter((name) => name.endsWith('.json'))
+  .map((name) => JSON.parse(readFileSync(join(smokeStore, name), 'utf8')))
+  .filter((sidecar) => Array.isArray(sidecar.plugins) && sidecar.plugins.length > 0)
+assert.equal(smokeSidecars.length, 1, 'one export carries the plugin')
+const smokeSidecar = smokeSidecars[0]
 assert.equal(smokeSidecar.plugins.length, 1, 'the sidecar lists the plugin')
 assert.equal(smokeSidecar.plugins[0].safeName, 'local-smoke')
 assert.equal(smokeSidecar.plugins[0].restorable, true)
@@ -419,9 +425,9 @@ assert.ok(existsSync(join(HOME, 'dsh-go', 'plugins', 'local-smoke', 'package.jso
 assert.ok(stubCalls().some((line) => /^plugin --profile web add /.test(line)), 'dsh plugin add ran')
 
 // now the payload exists: the row must say so instead of offering a silent relink
-assert.match(pluginRowOf().subtitle, /已存在 · 将跳过/)
+assert.match(pluginRowOf().subtitle, /已存在 · 将跳过（命令行 --force 可覆盖）/)
 const refusedInstall = registered.panels.backup.actions.installPlugin({}, { value: pluginRowOf().action.args })
-assert.equal(refusedInstall.toast, '已存在同名插件，默认跳过')
+assert.match(refusedInstall.toast, /--force/, 'the panel says where the override lives')
 registered.panels.backup.actions.closePlugins()
 assert.ok(JSON.stringify(registered.panels.backup.view({}, { locale: 'zh-CN' })).includes('备份数量'), 'back from the plugin view')
 

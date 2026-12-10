@@ -166,8 +166,11 @@ node bin/dshgo-backup.mjs restore <归档> --plugins local-agentmemory --session
 - **npm 插件**不进包：按 `name@version` 交给 `dsh plugin add` 联网装（不校验 integrity）。
 - **不可恢复的插件**（缺 `dsh.bundle.patch` / 入口）在 `auto` 下跳过并写明原因、任务 `partial`；
   显式点名它直接报用法错误。
+- **`auto` 跳过备份插件自身**：装回它等于替换正在执行的代码（多半还是同一个版本），所以
+  `--plugins auto` 会略过并提示；确实要装就显式写 `--plugins @song860/dshgo-backup`，
+  输出会警告「当前运行的副本会被替换」。
 - 面板：选中带插件的备份后点「恢复插件」，逐项「装回」（点一次确认、再点一次执行）；
-  已存在的行会写「已存在 · 将跳过」。「全部恢复」不会安装插件。
+  已存在的行会写「已存在 · 将跳过（命令行 --force 可覆盖）」。「全部恢复」不会安装插件。
 
 ## 恢复工作区文件
 
