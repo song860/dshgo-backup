@@ -1595,7 +1595,7 @@ test('export --with workspace packs files and records the exclusions', () => {
   assert.deepEqual(readdirSync(join(home, 'dsh-go-backup', 'tmp')), [], 'staging must be cleaned')
 })
 
-test('content audit reads big files by head/middle/tail and reports what it skipped', () => {
+test('content audit reads every text file whole up to 16 MiB', () => {
   const dir = join(ROOT, 'ws-scan-cover')
   rmSync(dir, { recursive: true, force: true })
   mkdirSync(dir, { recursive: true })
@@ -1604,29 +1604,38 @@ test('content audit reads big files by head/middle/tail and reports what it skip
     body.write('\nkey: sk-abcdefgh12345678\n', offset)
     writeFileSync(join(dir, name), body)
   }
-  // 390 KiB: above the old 256 KiB cap, and the key sits at the very end
+  // 390 KiB: above the old 256 KiB cap, key at the very end
   withKeyAt('large-tail.md', 390000, 390000 - 26)
-  // 2 MiB: sampled; the middle window must see this one
-  withKeyAt('sampled-mid.md', 2 * 1024 * 1024, 1024 * 1024)
-  // 2 MiB: sampled, key between windows — allowed to miss, but it must be counted as sampled
-  withKeyAt('sampled-gap.md', 2 * 1024 * 1024, 512 * 1024)
-  // above the per-file cap: never read, but counted
-  withKeyAt('huge.md', 5 * 1024 * 1024, 5 * 1024 * 1024 - 26)
-  writeFileSync(join(dir, 'binary.md'), Buffer.alloc(64))
+  // 2 MiB, key at a quarter: used to fall between sampled windows, now read whole
+  withKeyAt('mid-2m.md', 2 * 1024 * 1024, 512 * 1024)
   writeFileSync(join(dir, 'proj-key.md'), 'key: sk-proj-abcdefgh12345678\n')
+  writeFileSync(join(dir, 'binary.md'), Buffer.alloc(64))
 
   const plan = collectWorkspaceFiles(dir, { scanSecrets: true })
   const flagged = new Set(plan.contentWarnings.map((item) => item.path))
   assert.ok(flagged.has('large-tail.md'), 'a key at the end of a 390 KiB file must warn')
-  assert.ok(flagged.has('sampled-mid.md'), 'a key at the middle of a sampled file must warn')
+  assert.ok(flagged.has('mid-2m.md'), 'a 2 MiB file is read whole, so its middle must be seen')
   assert.ok(flagged.has('proj-key.md'), 'dashes inside an sk- key must not stop the match')
-  assert.equal(flagged.has('huge.md'), false, 'files above the per-file cap are not read')
-  assert.equal(plan.scanSkipped.oversize, 1, 'the oversized file is counted, not dropped silently')
-  assert.equal(plan.scanSkipped.sampled, 2, 'two files were only sampled')
+  assert.equal(plan.scanned, 3, 'the binary file is not counted as scanned')
+  assert.equal(plan.scanSkipped.sampled, 0, 'nothing at this size is sampled')
   assert.equal(plan.scanSkipped.files, 0)
   assert.equal(plan.scanSkipped.budget, 0)
-  assert.equal(plan.scanned, 4, 'the binary file is not counted as scanned')
-  assert.ok(plan.scanBytes > 0)
+  assert.ok(plan.scanBytes >= 390000 + 2 * 1024 * 1024, 'the whole of both files was read')
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test('content audit samples only above 16 MiB and counts how many it sampled', () => {
+  const dir = join(ROOT, 'ws-scan-sampled')
+  rmSync(dir, { recursive: true, force: true })
+  mkdirSync(dir, { recursive: true })
+  const big = Buffer.alloc(17 * 1024 * 1024, 'x')
+  big.write('\nkey: sk-abcdefgh12345678\n', big.length - 26)
+  writeFileSync(join(dir, 'big-17m.md'), big)
+
+  const plan = collectWorkspaceFiles(dir, { scanSecrets: true })
+  assert.equal(plan.contentWarningTotal, 1, 'the tail window still sees a key at the end')
+  assert.equal(plan.scanSkipped.sampled, 1, 'the sampled file is counted')
+  assert.ok(plan.scanBytes < 3 * 1024 * 1024, 'only head and tail are read, not all 17 MiB')
   rmSync(dir, { recursive: true, force: true })
 })
 
@@ -1643,15 +1652,15 @@ test('content audit stays linear on a file full of one repeated character', () =
   rmSync(dir, { recursive: true, force: true })
 })
 
-test('export reports the files the content audit could not read', () => {
-  const dir = makeWorkspace('ws-scan-cap', (ws) => writeFileSync(join(ws, 'huge.md'), Buffer.alloc(5 * 1024 * 1024, 'x')))
+test('export reports files that were only sampled', () => {
+  const dir = makeWorkspace('ws-scan-cap', (ws) => writeFileSync(join(ws, 'big.md'), Buffer.alloc(17 * 1024 * 1024, 'x')))
   const home = workspaceHome('ws-scan-cap-home', [dir])
   const res = cli(['export', '--with', 'workspace', '--settings', 'none', '--no-mirror'], home)
   assert.equal(res.ok, true)
-  assert.ok(res.result.warnings.some((warning) => warning.includes('超过 4 MiB')), 'oversized files must be reported')
+  assert.ok(res.result.warnings.some((warning) => warning.includes('超过 16 MiB')), 'sampled files must be reported')
   const ws = res.result.workspaces[0]
-  assert.equal(ws.contentOversize, 1)
-  assert.equal(ws.contentSampled, 0)
+  assert.equal(ws.contentSampled, 1)
+  assert.equal(ws.contentUnscanned, 0)
   assert.ok(ws.contentScanned >= 1)
 })
 

@@ -131,9 +131,9 @@ node bin/dshgo-backup.mjs export --with workspace --workspace /root/workspace,/r
   `--include-node-modules`、`--workspace-exclude 'dist,*.tmp'` 可调整。
 - **敏感文件**：文件名命中 `.env`、`.env.*`、`*.pem`、`*.key`、`id_rsa*`、`*.p12`、`*credential*`、`*token*`
   的默认不打包（`.env.example` / `.env.sample` / `.env.template` 例外），`--include-sensitive` 才包含；
-  内容命中 `sk-`、`Bearer`、`token=`、高熵串时只告警、不排除。扫描边界：≤1 MiB 的文本文件整篇读；
-  1–4 MiB 只读开头、中间、结尾各 64 KiB（间隔里的密钥会漏）；>4 MiB 不读，但报告里会写出个数（`contentOversize`）。
-  每个工作区最多扫 10000 个文本文件、读取总量 64 MiB，触顶时报告会说明还有多少没扫。
+  内容命中 `sk-`、`Bearer`、`token=`、高熵串时只告警、不排除。扫描边界：≤16 MiB 的文本文件**整篇**读；
+  更大的文件抽开头、结尾各 1 MiB（中间那段会漏，报告里写明有几个这样的文件）；每个工作区最多扫
+  20000 个文本文件、读取总量 256 MiB，触顶时报告会说明还有多少没扫。实测约 9 ms/MiB（60 MB 工作区约 0.5 s）。
 - **规模**：单文件默认 1 GB，整包默认 20 万文件 / 20 GB，按整包合计在开跑前检查，超了直接拒绝，
   `--allow-oversize` 才放行（`--force` 只管覆盖冲突）。`--workspace-max-file <MB>`、
   `--workspace-max-files <n>`、`--workspace-max-bytes <GB>` 可调。空间按「staging + 私有归档 + 共享副本」
@@ -418,8 +418,8 @@ node bin/dshgo-backup.mjs status [jobId]
 - 插件恢复不自动重启引擎（装完要自己重启）；`--force` 留下的 `.bak-<时间>` 不会自动清理；
   从面板装插件不会带 `--allow-engine`，`engines.dsh` 不匹配时需要用命令行的 `--allow-engine`。
 - 面板的「恢复插件」不提供 `--force`：已存在的插件会被跳过，覆盖安装要用命令行。
-- 工作区内容扫描是抽样式的：≤1 MiB 全读，1–4 MiB 只看首/中/尾各 64 KiB（间隔里的密钥会漏），
-  >4 MiB 不读且只在报告里计数；二进制文件不扫。达到数量/读取总量上限时，报告会写出还有多少文件没扫。
+- 工作区内容扫描：≤16 MiB 的文本文件整篇读；更大的只抽首尾各 1 MiB（中间那段会漏，报告里会写出这类文件
+  的个数）；二进制文件不扫。达到数量（20000 个）/读取总量（256 MiB）上限时，报告会写出还有多少文件没扫。
 - 设置恢复后需要重启引擎（引擎侧）或重启 App（界面）；设置可以单独恢复（面板两行入口或 `--settings-only`）。
 - 伙伴状态（`companion/state.json`）默认导出但不默认恢复：面板两行入口暂时没有它，要用
   `--settings companion --allow-engine` 显式恢复（面板暂时没有这一项）；工作区登记（`storages/workspace.json`）
