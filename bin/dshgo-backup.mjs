@@ -10,7 +10,7 @@ import { MAX_ENTRIES, createArchive, extractArchive, listEntries, readMember, ve
 import { MAX_MANIFEST_BYTES, assertManifest, createManifest, finalizeManifest, sha256File, serializeManifest, summarizeManifest } from '../lib/core/manifest.mjs'
 import { bundleDigest, bundleMetadata, copyPluginBundle, looksLikePlugin, packPluginTarball } from '../lib/core/plugin.mjs'
 import { SETTINGS, SETTING_BY_KEY, exportSettings, rollbackSettings, restoreSettings, settingsForRestore } from '../lib/core/settings.mjs'
-import { WORKSPACE_MAX_BYTES, WORKSPACE_MAX_FILE_BYTES, WORKSPACE_MAX_FILES, WORKSPACE_SKIP_LIMIT, checkEntryBudget, checkWorkspaceLimits, collectWorkspaceFiles, copyWorkspaceFiles, describeSkipCounts, discoverWorkspaces, isProblemReason, planWorkspaceTarget, restorableWorkspaceTarget, restoreWorkspaceFiles, rollbackWorkspaces, selectWorkspacesForRestore, spaceNeeds } from '../lib/core/workspace.mjs'
+import { SCAN_DEFAULTS, WORKSPACE_MAX_BYTES, WORKSPACE_MAX_FILE_BYTES, WORKSPACE_MAX_FILES, WORKSPACE_SKIP_LIMIT, checkEntryBudget, checkWorkspaceLimits, collectWorkspaceFiles, copyWorkspaceFiles, describeSkipCounts, discoverWorkspaces, isProblemReason, planWorkspaceTarget, restorableWorkspaceTarget, restoreWorkspaceFiles, rollbackWorkspaces, selectWorkspacesForRestore, spaceNeeds } from '../lib/core/workspace.mjs'
 import { allocateSafeName, collectPluginFiles, copyPluginPlan, describePluginSkips, discoverNativePlugins } from '../lib/core/plugins.mjs'
 import { checkStagedPlugin, chooseProfile, copyStagedPlugin, describePluginResult, planPluginTarget, pluginTargetPath, registeredPlugins, rollbackPluginInstall, runDshPlugin, satisfiesDshRange, saveProfileState, selectPluginsForRestore } from '../lib/core/plugin-restore.mjs'
 import { acquireLock, createJob, ensureLayout, latestStatus, readStatus, releaseLock, runningStatus, writeStatus } from '../lib/core/job.mjs'
@@ -83,12 +83,13 @@ class CliError extends Error {
 const BOOLEAN_OPTIONS = new Set([
   'json', 'force', 'rebuild', 'allow-engine', 'include-no-cwd', 'allow-orphan', 'no-mirror',
   'settings-only', 'recover-shared', 'include-node-modules', 'include-sensitive', 'allow-oversize',
-  'all', 'workspace-in-place', 'workspace-overwrite',
+  'all', 'workspace-in-place', 'workspace-overwrite', 'no-scan',
 ])
 const VALUE_OPTIONS = new Set([
   'dsh-home', 'session', 'settings', 'job', 'out', 'archive', 'keep-full', 'keep-session',
   'with', 'workspace', 'workspace-exclude', 'workspace-max-file', 'workspace-max-files', 'workspace-max-bytes',
   'workspace-map', 'workspace-dir', 'plugins', 'dsh-version',
+  'scan-max-files', 'scan-max-file-size', 'scan-budget',
 ])
 
 function parseArgs(argv) {
@@ -786,6 +787,12 @@ function exportWorkspaces({ dshHome, layout, job, staging, options, manifest, se
   const maxFileBytes = numericOption(options, 'workspace-max-file', WORKSPACE_MAX_FILE_BYTES, 1024 * 1024)
   const maxFiles = numericOption(options, 'workspace-max-files', WORKSPACE_MAX_FILES)
   const maxBytes = numericOption(options, 'workspace-max-bytes', WORKSPACE_MAX_BYTES, 1024 * 1024 * 1024)
+  const scanSecrets = options['no-scan'] !== true
+  const scanLimits = {
+    maxFiles: numericOption(options, 'scan-max-files', SCAN_DEFAULTS.maxFiles),
+    fullBytes: numericOption(options, 'scan-max-file-size', SCAN_DEFAULTS.fullBytes, 1024 * 1024),
+    totalBytes: numericOption(options, 'scan-budget', SCAN_DEFAULTS.totalBytes, 1024 * 1024),
+  }
 
   const collected = discovery.workspaces.map((workspace) => ({
     workspace,
@@ -797,6 +804,8 @@ function exportWorkspaces({ dshHome, layout, job, staging, options, manifest, se
       allowOversize,
       dshHome,
       persistentRoot: persistentRoot(),
+      scanSecrets,
+      scanLimits,
     }),
   }))
   const totalFiles = collected.reduce((sum, item) => sum + item.plan.files.length, 0)
@@ -853,7 +862,9 @@ function exportWorkspaces({ dshHome, layout, job, staging, options, manifest, se
     }
     const scan = plan.scanSkipped ?? {}
     if ((scan.sampled ?? 0) > 0) {
-      warnings.push(`工作区 ${workspace.path}：${scan.sampled} 个文件超过 16 MiB，只抽了首尾各 1 MiB（间隔里的密钥可能漏）`)
+      const sizeText = `${Math.round(scanLimits.fullBytes / (1024 * 1024))} MiB`
+      const sampleText = `${Math.round((scanLimits.sampleBytes ?? SCAN_DEFAULTS.sampleBytes) / (1024 * 1024))} MiB`
+      warnings.push(`工作区 ${workspace.path}：${scan.sampled} 个文件超过 ${sizeText}，只抽了首尾各 ${sampleText}（间隔里的密钥可能漏）`)
     }
     if ((scan.files ?? 0) + (scan.budget ?? 0) > 0) {
       warnings.push(`工作区 ${workspace.path}：另有 ${(scan.files ?? 0) + (scan.budget ?? 0)} 个文件因扫描数量/读取总量上限未扫描`)
@@ -2494,6 +2505,7 @@ async function main() {
          [--settings default|none|ui,agents,workspace,companion] [--workspace-exclude <glob,...>]
          [--workspace-max-file <MB>] [--workspace-max-files <n>] [--workspace-max-bytes <GB>]
          [--include-node-modules] [--include-sensitive] [--allow-oversize]
+         [--no-scan] [--scan-max-files <n>] [--scan-max-file-size <MB>] [--scan-budget <MB>]
          [--out <目录>] [--no-mirror] [--include-no-cwd] [--json]
   export-session <sessionId> [--out <目录>] [--json]
   import <归档> [--force] [--json]
