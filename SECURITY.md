@@ -65,6 +65,7 @@
 | 工作区敏感文件 | `lib/core/workspace.mjs` `matchesSensitiveName` | 文件名命中默认排除，`--include-sensitive` 才包含；内容命中只告警 |
 | 插件包边界 | `lib/core/plugins.mjs` | 只备 profile 登记且带 `dshGo` 的非官方插件；包外符号链接不跟随；`safeName` 是单段路径名；`dsh.bundle.patch` / `main` 缺失的包标 `restorable: false` |
 | 插件安装目标（不可信归档） | `lib/core/plugin-restore.mjs` `pluginTargetPath` | 落点只由 manifest 的 `safeName` 决定（必须是不含 `/` 的安全路径段）；`sourcePath`/`source`/`originalPath` 只用于展示，不参与拼路径 |
+| 参数注入 | `bin/dshgo-backup.mjs` `parseArgs` | 子进程用 argv 数组（不经 shell）；`--x` 的取值不允许以 `--` 开头，被篡改的 sidecar 把包名写成 `--force` 只会得到「需要一个值」的错误，注入不了旗标 |
 | 插件安装前预检 | `lib/core/plugin-restore.mjs` `checkStagedPlugin` | 在**解出来的副本**里重新检查 `package.json`、`dsh.bundle.patch` 与 `main` 入口：`dsh plugin add` 对缺补丁的包会装成普通依赖并退出 0，装之前就要拒绝 |
 | 插件同名冲突 | `lib/core/plugin-restore.mjs` `planPluginTarget` | 目标目录已存在或 profile 已登记该包时默认跳过；`--force` 先把旧目录改名为 `<名>.bak-<时间>` 再装，不原地覆盖；`--allow-oversize` 不能代替 `--force` |
 | 插件安装回滚 | `lib/core/plugin-restore.mjs` `saveProfileState` / `rollbackPluginInstall` | 安装前把 `package.json`、`pnpm-lock.yaml` 复制到 `rollback/<restoreId>/`；失败时删半装目录、`.bak` 改回原位、按字节还原这两个文件、删 `node_modules/<包名>` 链接 |
