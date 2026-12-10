@@ -1277,6 +1277,8 @@ function makeWorkspace(name, extra = null) {
   writeFileSync(join(dir, '.env'), 'SECRET=1\n')
   writeFileSync(join(dir, '.env.example'), 'SECRET=\n')
   writeFileSync(join(dir, 'bin', 'run.sh'), '#!/bin/sh\necho hi\n')
+  // a leading dash and a space must survive the tar file list (--verbatim-files-from)
+  writeFileSync(join(dir, '-dash name.txt'), 'dash\n')
   chmodSync(join(dir, 'bin', 'run.sh'), 0o755)
   linkSync(join(dir, 'bin', 'run.sh'), join(dir, 'bin', 'copy.sh'))
   symlinkSync('/etc/passwd', join(dir, 'passwd-link'))
@@ -1399,7 +1401,7 @@ test('export --with workspace packs files and records the exclusions', () => {
   const ws = res.result.workspaces[0]
   assert.equal(ws.key, 'w1')
   assert.equal(ws.path, dir)
-  assert.equal(ws.files, 7, 'seven files survive the default rules')
+  assert.equal(ws.files, 8, 'eight files survive the default rules')
 
   const members = tarMembers(res.result.archive)
   for (const name of [
@@ -1411,6 +1413,7 @@ test('export --with workspace packs files and records the exclusions', () => {
     'workspace/w1/bin/copy.sh',
     'workspace/w1/.env.example',
     'workspace/w1/notes.md',
+    'workspace/w1/-dash name.txt',
   ]) assert.ok(members.includes(name), `${name} is missing`)
   assert.equal(members.some((name) => name.includes('/node_modules/')), false, 'node_modules excluded by default')
   assert.equal(members.includes('workspace/w1/.env'), false, 'sensitive file excluded by default')
