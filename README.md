@@ -143,7 +143,31 @@ node bin/dshgo-backup.mjs export --with sessions,workspace,plugins  # 会话 + �
   只留先登记的那个并告警。
 - **归档里长什么样**：`plugins/<safeName>/…`（`@song860/dshgo-backup` → `song860-dshgo-backup`），
   manifest 的 `plugins` 记包名、版本、`engines.dsh`、来源、注册信息、贡献 id、依赖清单和可恢复标记。
-- **恢复**还没做：阶段 H（0.1.23）实现 `restore --plugins` 与面板入口；本版本只导出。
+
+## 恢复原生插件
+
+插件不在默认恢复范围里（`--all` 也不含它）：装插件等于换运行中的代码，必须单独确认。
+
+```sh
+node bin/dshgo-backup.mjs restore <归档> --plugins auto --session none --settings none   # 装回全部可恢复的插件
+node bin/dshgo-backup.mjs restore <归档> --plugins local-agentmemory --session none --settings none
+```
+
+- **落到哪**：`$DSH_HOME/dsh-go/plugins/<safeName>`，然后 `dsh plugin --profile <profile> add <目录>`。
+  `profile` 取归档里第一个本机存在的 profile；都不存在就按记录的名字首次初始化。装完**要重启引擎**才会加载。
+- **同名冲突默认跳过**：目标目录已存在、或 profile 已经登记该包时只报告、不动手
+  （`dsh plugin add` 对同名包是静默重链，不会报错）。`--force` 会先把旧目录改名成
+  `<目录>.bak-<时间>` 再装，`.bak` 不会自动删除。`--allow-oversize` 只管体积，不能当覆盖用。
+- **失败会回滚**：找不到 `dsh`、`dsh plugin add` 非零退出、超时（300 s）→ 删掉半装的目录、
+  把 `.bak` 改回原位、还原 profile 的 `package.json` / `pnpm-lock.yaml`、清理 pnpm 留下的
+  `node_modules/<包名>` 链接，任务记 `partial`，其余插件照常继续。
+- **版本不匹配默认拒绝**：按当前 DSH 版本比 `engines.dsh`；`--allow-engine` 会先写一个**只对这个版本**生效的
+  豁免（`dsh plugin allow-version … --accept-risk`）再装。检测不到引擎版本时加 `--dsh-version <版本>`。
+- **npm 插件**不进包：按 `name@version` 交给 `dsh plugin add` 联网装（不校验 integrity）。
+- **不可恢复的插件**（缺 `dsh.bundle.patch` / 入口）在 `auto` 下跳过并写明原因、任务 `partial`；
+  显式点名它直接报用法错误。
+- 面板：选中带插件的备份后点「恢复插件」，逐项「装回」（点一次确认、再点一次执行）；
+  已存在的行会写「已存在 · 将跳过」。「全部恢复」不会安装插件。
 
 ## 恢复工作区文件
 
@@ -316,7 +340,8 @@ node bin/dshgo-backup.mjs delete <归档名>
 node bin/dshgo-backup.mjs import <归档> [--force]
 node bin/dshgo-backup.mjs verify <归档>
 node bin/dshgo-backup.mjs restore <归档> [--session <id,...|all|none>] [--settings default|none|ui,agents,workspace,companion]
-      [--workspace all|none|<key|原路径,...>] [--all] [--workspace-map <from>=<to>[,...]]
+      [--workspace all|none|<key|原路径,...>] [--plugins none|auto|<包名,...>]
+      [--all] [--workspace-map <from>=<to>[,...]] [--dsh-version <版本>]
       [--workspace-in-place] [--workspace-overwrite] [--workspace-dir <目录>]
       [--allow-engine] [--force] [--settings-only] [--recover-shared]
 node bin/dshgo-backup.mjs rollback <restoreId>
@@ -329,11 +354,12 @@ node bin/dshgo-backup.mjs status [jobId]
 
 - 附件不备份：恢复后历史图片/文件可能不显示。
 - 工作区导出（`--with workspace`）与恢复（`--workspace`）、插件导出（`--with plugins`）都只在 CLI 里；
-  面板的范围勾选、恢复工作区与恢复插件入口在阶段 I（当前面板的「立即备份」仍只备会话+设置，
-  整包恢复也不会动工作区文件或插件）。
+  面板的范围勾选与「恢复工作区」入口在阶段 I（当前面板的「立即备份」仍只备会话+设置，
+  整包恢复也不会动工作区文件）。插件恢复已经有面板入口（「恢复插件」）。
 - 工作区默认排除 `node_modules` 与缓存目录；需要时用 `--include-node-modules` 等参数重新导出。
-- 插件恢复（`restore --plugins`）在 0.1.23 才实现：本版本只导出，manifest 里 `restorable: false` 的插件
-  （缺补丁/入口）恢复时会被跳过。
+- 插件恢复不自动重启引擎（装完要自己重启）；`--force` 留下的 `.bak-<时间>` 不会自动清理；
+  从面板装插件不会带 `--allow-engine`，`engines.dsh` 不匹配时需要用命令行的 `--allow-engine`。
+- 面板的「恢复插件」不提供 `--force`：已存在的插件会被跳过，覆盖安装要用命令行。
 - 工作区内容扫描只覆盖 ≤256 KiB 的常见文本文件（最多 2000 个），大文件或二进制里的密钥不会告警。
 - 设置恢复后需要重启引擎（引擎侧）或重启 App（界面）；设置可以单独恢复（面板两行入口或 `--settings-only`）。
 - 伙伴状态（`companion/state.json`）默认导出但不默认恢复：面板两行入口暂时没有它，要用

@@ -12,6 +12,7 @@ import { bundleDigest, bundleMetadata, copyPluginBundle, looksLikePlugin } from 
 import { SETTINGS, SETTING_BY_KEY, exportSettings, rollbackSettings, restoreSettings, settingsForRestore } from '../lib/core/settings.mjs'
 import { WORKSPACE_MAX_BYTES, WORKSPACE_MAX_FILE_BYTES, WORKSPACE_MAX_FILES, WORKSPACE_SKIP_LIMIT, checkEntryBudget, checkWorkspaceLimits, collectWorkspaceFiles, copyWorkspaceFiles, describeSkipCounts, discoverWorkspaces, isProblemReason, planWorkspaceTarget, restorableWorkspaceTarget, restoreWorkspaceFiles, rollbackWorkspaces, selectWorkspacesForRestore, spaceNeeds } from '../lib/core/workspace.mjs'
 import { allocateSafeName, collectPluginFiles, copyPluginPlan, describePluginSkips, discoverNativePlugins } from '../lib/core/plugins.mjs'
+import { checkStagedPlugin, chooseProfile, copyStagedPlugin, describePluginResult, planPluginTarget, pluginTargetPath, registeredPlugins, rollbackPluginInstall, runDshPlugin, satisfiesDshRange, saveProfileState, selectPluginsForRestore } from '../lib/core/plugin-restore.mjs'
 import { acquireLock, createJob, ensureLayout, latestStatus, readStatus, releaseLock, runningStatus, writeStatus } from '../lib/core/job.mjs'
 import { addIndexEntry, deleteArchive, findRestore, listReports, loadIndex, loadLedger, mergedArchives, pruneStores, rebuildIndex, removeLedgerEntry, sidecarPathFor, upsertLedgerEntry, writeJson, writeReport, readJson } from '../lib/core/report.mjs'
 
@@ -87,7 +88,7 @@ const BOOLEAN_OPTIONS = new Set([
 const VALUE_OPTIONS = new Set([
   'dsh-home', 'session', 'settings', 'job', 'out', 'archive', 'keep-full', 'keep-session',
   'with', 'workspace', 'workspace-exclude', 'workspace-max-file', 'workspace-max-files', 'workspace-max-bytes',
-  'workspace-map', 'workspace-dir',
+  'workspace-map', 'workspace-dir', 'plugins', 'dsh-version',
 ])
 
 function parseArgs(argv) {
@@ -1384,9 +1385,12 @@ function recoveryNote(pluginDir) {
     `  node "${cliPath}" verify <归档名>`,
     `  node "${cliPath}" restore <归档名> --settings default`,
     `  node "${cliPath}" restore <归档名> --workspace all --session none --settings none   # 只恢复工作区文件`,
+    `  node "${cliPath}" restore <归档名> --plugins auto --session none --settings none     # 装回备份里的原生插件`,
     '',
     '说明：',
     '- 恢复只读私有目录：共享存储里的归档要先 import；面板点恢复会自动导入。',
+    '- 装插件会调用 dsh plugin add；同名默认跳过，加 --force 才把旧目录改名成 .bak-<时间> 再装，失败会回滚。',
+    '- engines.dsh 与本机不匹配时默认拒绝；确认可用再加 --allow-engine（会写一条只对该版本生效的豁免）。',
     '- 恢复会生成新会话 id，不覆盖、不删除任何已有对话。',
     '- 恢复是写盘操作；如果 App 会话列表没变化，先重进列表，仍看不到再重启引擎。',
     '- 恢复设置（ui.json / AGENTS.md / 引擎渠道）需要重启 App 或引擎。',
@@ -1640,11 +1644,149 @@ async function restoreWorkspaceSelection({ dshHome, layout, job, manifest, verif
   return results
 }
 
+/**
+ * Install the selected plugins of an already verified archive. Each plugin is
+ * independent: a failed `dsh plugin add` is rolled back and the next one still
+ * runs, because stopping halfway would leave the user with no idea which
+ * packages landed (plan §4.4).
+ *
+ * The archive is untrusted: the install target comes from `safeName` only, the
+ * package itself is re-checked inside the extracted copy, and `dsh plugin add` is
+ * only reached after the profile may rewrite its files safely.
+ */
+function restorePluginSelection({ dshHome, layout, job, manifest, verified, options, restoreId, stamp, selection, currentDsh, warnings }) {
+  const results = []
+  const selected = selection.selected
+  const force = options.force === true
+  const allowEngine = options['allow-engine'] === true
+  const registered = registeredPlugins(dshHome)
+  for (let index = 0; index < selected.length; index++) {
+    const entry = selected[index]
+    writeStatus(layout, job.id, {
+      phase: 'install-plugin',
+      progress: 72 + Math.round((index / Math.max(1, selected.length)) * 20),
+      detail: `${entry.name}（${index + 1}/${selected.length}）`,
+    })
+    const row = {
+      name: entry.name,
+      safeName: entry.safeName,
+      version: entry.version ?? null,
+      kind: entry.kind === 'npm' ? 'npm' : 'local',
+      profile: null,
+      targetPath: null,
+      backupPath: null,
+      files: 0,
+      bytes: 0,
+      action: 'failed',
+      reason: null,
+    }
+    let targetPath = null
+    let profileDir = null
+    let saved = null
+    let backupPath = null
+    let wroteTarget = false
+    try {
+      targetPath = pluginTargetPath(dshHome, entry.safeName)
+      row.targetPath = targetPath
+      const profile = chooseProfile(dshHome, entry.registered?.profiles)
+      profileDir = join(dshHome, 'profiles', profile)
+      row.profile = profile
+
+      // engines.dsh: `dsh plugin add` rejects an incompatible package with exit 1
+      // and rolls itself back (S2), but a clear reason here beats a pnpm error
+      const range = typeof entry.engines?.dsh === 'string' && entry.engines.dsh !== '' ? entry.engines.dsh : null
+      const fits = range === null ? null : satisfiesDshRange(range, currentDsh)
+      if (fits === false && !allowEngine) {
+        throw new Error(`engines.dsh「${range}」与本机 DSH ${currentDsh} 不匹配（确认可用后加 --allow-engine）`)
+      }
+      const needsExemption = fits === false
+      if (needsExemption && (typeof entry.version !== 'string' || entry.version === '')) {
+        throw new Error('无法确定插件版本，不能写入版本豁免')
+      }
+
+      // npm plugins are not packed: the add fetches the exact version by name
+      const stagedDir = join(verified.extractionDir, 'plugins', entry.safeName)
+      if (row.kind === 'local') {
+        const staged = checkStagedPlugin(stagedDir, { name: entry.name })
+        if (staged.problem !== null) throw new Error(`包不可安装：${staged.problem}`)
+        if (staged.warning !== null) warnings.push(`${entry.name}：${staged.warning}`)
+      }
+
+      const plan = planPluginTarget({ targetPath, name: entry.name, registered, force, stamp })
+      if (plan.action === 'skip') {
+        row.action = 'skipped'
+        row.reason = plan.reason
+        results.push(row)
+        continue
+      }
+      if (plan.reason !== null) warnings.push(`${entry.name}：${plan.reason}`)
+
+      const free = freeBytes(dshHome)
+      const need = Number.isFinite(entry.bytes) ? entry.bytes * 1.2 : 0
+      if (free !== null && need > 0 && free < need) {
+        throw new Error(`空间不足：需要约 ${human(Math.round(need))}，可用 ${human(free)}`)
+      }
+
+      // everything below may rewrite the profile: save it first, then mutate
+      saved = saveProfileState({ profileDir, rollbackDir: join(layout.rollback, restoreId), tag: entry.safeName })
+      if (plan.backupPath !== null) {
+        renameSync(targetPath, plan.backupPath)
+        backupPath = plan.backupPath
+        row.backupPath = plan.backupPath
+      }
+      if (row.kind === 'local') {
+        const copied = copyStagedPlugin({
+          sourceDir: stagedDir,
+          targetPath,
+          entries: manifest.files,
+          prefix: `plugins/${entry.safeName}`,
+        })
+        wroteTarget = true
+        row.files = copied.files
+        row.bytes = copied.bytes
+      }
+
+      if (needsExemption) {
+        const allowed = runDshPlugin(['--profile', profile, 'allow-version', `${entry.name}@${entry.version}`, '--dsh-version', currentDsh, '--accept-risk'])
+        if (!allowed.ok) throw new Error(`版本豁免失败：${allowed.reason}`)
+        warnings.push(`已为 ${entry.name}@${entry.version} 写入 DSH ${currentDsh} 的精确版本豁免（只对该版本有效）`)
+      }
+      const spec = row.kind === 'npm' ? `${entry.name}@${entry.version}` : targetPath
+      const added = runDshPlugin(['--profile', profile, 'add', spec])
+      if (!added.ok) throw new Error(added.reason)
+
+      row.action = 'installed'
+      results.push(row)
+    } catch (error) {
+      const touched = saved !== null || backupPath !== null || wroteTarget
+      const problems = touched
+        ? rollbackPluginInstall({
+          saved: saved?.saved ?? [],
+          targetPath: wroteTarget || backupPath !== null ? targetPath : null,
+          backupPath,
+          name: entry.name,
+          profileDir,
+        })
+        : []
+      row.action = 'failed'
+      row.reason = problems.length === 0 ? error.message : `${error.message}（回滚问题：${problems.join('；')}）`
+      results.push(row)
+      warnings.push(`插件恢复失败：${entry.name}（${error.message}）`)
+    }
+  }
+  for (const item of selection.skipped) {
+    warnings.push(`插件未安装：${item.name}（${item.reason}）`)
+  }
+  for (const note of selection.notes) warnings.push(note)
+  return results
+}
+
 async function cmdRestore({ options, positional }) {
   const target = positional[0]
   if (!target) {
     throw new CliError('用法：restore <归档> [--session <id,...|all|none>] [--settings default|none|ui,agents,workspace,companion] '
-      + '[--workspace all|none|<key|原路径,...>] [--all] [--allow-engine] [--force] [--settings-only] [--recover-shared]')
+      + '[--workspace all|none|<key|原路径,...>] [--plugins none|auto|<包名,...>] [--all] [--allow-engine] [--force] '
+      + '[--settings-only] [--recover-shared]')
   }
   if (!supported()) throw new CliError('当前 Node 不支持 zstd，无法读写会话', 3)
   const dshHome = resolveDshHome(options['dsh-home'])
@@ -1667,11 +1809,17 @@ async function cmdRestore({ options, positional }) {
   if (settingsOnly && options.session !== undefined && String(options.session) !== 'none') {
     throw new CliError('--settings-only 不能和 --session 一起用', 3)
   }
+  // --all never installs plugins: a plugin can replace running code, so it needs
+  // its own explicit `--plugins` (plan §4.4 step 4)
+  if (settingsOnly && options.plugins !== undefined && String(options.plugins) !== 'none') {
+    throw new CliError('--settings-only 不能和 --plugins 一起用', 3)
+  }
   const withSessions = !settingsOnly && String(options.session ?? 'all') !== 'none'
   const withSettings = settingsOnly || (options.settings !== undefined && String(options.settings) !== 'none')
   const withWorkspace = options.workspace !== undefined && String(options.workspace) !== 'none'
-  if (!withSessions && !withSettings && !withWorkspace) {
-    throw new CliError('没有选择任何要恢复的内容（--session / --settings / --workspace 至少选一项）', 3)
+  const withPlugins = options.plugins !== undefined && String(options.plugins) !== 'none'
+  if (!withSessions && !withSettings && !withWorkspace && !withPlugins) {
+    throw new CliError('没有选择任何要恢复的内容（--session / --settings / --workspace / --plugins 至少选一项）', 3)
   }
   if (options['workspace-map'] !== undefined && !withWorkspace) {
     throw new CliError('--workspace-map 需要同时用 --workspace 指定工作区', 3)
@@ -1888,6 +2036,50 @@ async function cmdRestore({ options, positional }) {
       }))
     }
 
+    // plugins last: an install can take minutes (pnpm), and a slow one must not
+    // hold up the data the user actually came for
+    let pluginResults = []
+    let pluginSkipped = []
+    if (withPlugins) {
+      let selection
+      try {
+        selection = selectPluginsForRestore({
+          plugins: manifest.plugins ?? [],
+          value: options.plugins,
+          self: PLUGIN_NAME,
+        })
+      } catch (error) {
+        // a name the user asked for that cannot be installed: nothing written yet
+        throw new CliError(error.message, 3)
+      }
+      if ((manifest.plugins ?? []).length === 0) warnings.push('归档里没有插件，--plugins 未安装任何东西')
+      pluginSkipped = selection.skipped
+      const currentDsh = options['dsh-version'] !== undefined ? String(options['dsh-version']) : dshVersion()
+      pluginResults = restorePluginSelection({
+        dshHome, layout, job, manifest, verified, options, restoreId, stamp, selection, currentDsh, warnings,
+      })
+    } else if ((manifest.plugins ?? []).length > 0) {
+      warnings.push(`归档包含 ${manifest.plugins.length} 个插件，本次未安装（加 --plugins auto 或 --plugins <包名>）`)
+    }
+
+    // one list for the report and the panel: entries the archive itself cannot
+    // restore are reported next to the ones that were attempted
+    const pluginRows = [
+      ...pluginResults,
+      ...pluginSkipped.map((item) => ({
+        name: item.name,
+        version: null,
+        kind: null,
+        profile: null,
+        targetPath: null,
+        backupPath: null,
+        files: 0,
+        bytes: 0,
+        action: 'skipped',
+        reason: item.reason,
+        problem: item.problem === true,
+      })),
+    ]
     const report = {
       restoreId,
       archive: verified.archivePath,
@@ -1898,6 +2090,7 @@ async function cmdRestore({ options, positional }) {
       unselected,
       workspaces: workspaceResults,
       workspaceSkipped,
+      plugins: pluginRows,
       settings: settingResults,
       compression: { source: sourceCompression, target: compression, remapped: withSessions && sourceCompression !== compression },
       rollbackDir,
@@ -1909,6 +2102,8 @@ async function cmdRestore({ options, positional }) {
         ...(settingResults.some((entry) => entry.action === 'failed') ? ['部分设置未能恢复，见设置明细'] : []),
         ...(settingResults.some((entry) => entry.action === 'restored' && entry.reload === 'engine') ? ['引擎设置需重启引擎生效'] : []),
         ...(settingResults.some((entry) => entry.action === 'restored' && entry.reload === 'app') ? ['界面设置需重启 App 生效'] : []),
+        ...(pluginResults.some((entry) => entry.action === 'failed') ? ['部分插件未能安装，失败项的 profile 已回滚'] : []),
+        ...(pluginResults.some((entry) => entry.action === 'installed') ? ['插件需重启引擎才会加载'] : []),
         '凭据未备份，模型渠道可能需要重新填写 Key',
       ],
     }
@@ -1927,9 +2122,15 @@ async function cmdRestore({ options, positional }) {
 
     const summary = summarizeRestore(settingResults)
     const workspaceFailed = workspaceResults.filter((entry) => entry.action === 'failed').length
+    const pluginFailed = pluginRows.filter((entry) => entry.action === 'failed').length
+    const pluginInstalled = pluginRows.filter((entry) => entry.action === 'installed').length
+    // an entry the archive itself marks unrestorable is a problem with the backup:
+    // it makes the task partial instead of looking like a clean skip
+    const pluginProblemSkipped = pluginRows.filter((entry) => entry.problem === true).length
     writeStatus(layout, job.id, {
       state: skipped.length > 0 || workspaceFailed > 0 || sessionWarning !== null
         || settingResults.some((entry) => entry.action === 'failed')
+        || pluginFailed > 0 || pluginProblemSkipped > 0
         ? 'partial'
         : 'done',
       phase: 'done',
@@ -1949,6 +2150,14 @@ async function cmdRestore({ options, positional }) {
         workspacePaths: workspaceResults
           .filter((entry) => entry.action === 'restored')
           .map((entry) => entry.targetPath),
+        plugins: {
+          installed: pluginInstalled,
+          failed: pluginFailed,
+          skipped: pluginRows.filter((entry) => entry.action === 'skipped').length,
+        },
+        pluginNames: pluginRows
+          .filter((entry) => entry.action === 'installed')
+          .map((entry) => entry.name),
         needRestart: report.warnings,
         sessions: written.map((item) => ({ newId: item.newId, originalId: item.originalId, events: item.events })),
       },
@@ -2116,6 +2325,15 @@ function printHuman(command, result) {
     for (const item of value.report.workspaceSkipped ?? []) {
       console.log(`  工作区 ${item.key} 未单独恢复：${item.reason}`)
     }
+    for (const item of value.report.plugins ?? []) {
+      if (item.action === 'installed') {
+        const how = item.kind === 'npm' ? 'npm' : '本地源码'
+        const backup = item.backupPath === null ? '' : `，旧目录备份在 ${item.backupPath}`
+        console.log(`  插件 ${describePluginResult(item)} 已装回（${how}，profile ${item.profile}，${item.files} 文件${backup}）`)
+      } else {
+        console.log(`  插件 ${describePluginResult(item)}`)
+      }
+    }
     if (value.summary?.restored) console.log(`  设置已恢复 ${value.summary.restored} 项`)
     if (value.summary?.failed) console.log(`  设置失败 ${value.summary.failed} 项`)
     for (const item of value.report.settings ?? []) {
@@ -2190,7 +2408,8 @@ async function main() {
   sync [--json]
   delete <归档名> [--json]
   restore <归档> [--session <id,...|all|none>] [--settings default|none|ui,agents,workspace,companion]
-          [--workspace all|none|<key|原路径,...>] [--all] [--workspace-map <from>=<to>[,...]]
+          [--workspace all|none|<key|原路径,...>] [--plugins none|auto|<包名,...>]
+          [--all] [--workspace-map <from>=<to>[,...]] [--dsh-version <版本>]
           [--workspace-in-place] [--workspace-overwrite] [--workspace-dir <目录>]
           [--allow-engine] [--force] [--settings-only] [--recover-shared] [--json]
   rollback <restoreId> [--json]

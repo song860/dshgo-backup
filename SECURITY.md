@@ -16,7 +16,9 @@
 - **工作区恢复不覆盖内容目录**：只有原路径**不存在**才直接恢复；已存在且非空时落到同级
   `-restored-<时间>`，原目录一字不改；`--workspace-overwrite` 是显式选项，会先把原目录改名为
   `.bak-<时间>` 再写；权限只恢复 manifest 里的执行位（`0700`/`0600`），`setuid`/`setgid` 一律剥离。
-- **不改 profile 登记**：`profiles/*/package.json`、lockfile、`node_modules`、`skills/` 都不由插件修改；装/卸载只走官方 `dsh plugin` 命令。
+- **profile 登记只经官方命令间接改**：插件自己从不直接写 `profiles/*/package.json`、lockfile、
+  `node_modules`、`skills/`。唯一的例外是显式 `restore --plugins`：它先备份这些文件，再调用官方的
+  `dsh plugin add`（改登记的是 `dsh` 自己），失败时按字节还原并清掉 pnpm 留下的链接（见下）。
 - **读 profile 配置但不默认写**：默认导出会读 `profiles/<profile>/cordis.patch.yml`（渠道与预设）；
   只有显式 `--settings profile-patch --allow-engine` 才会写回。
 - **标题只读投影缓存**：会话标题从 `storages/session_projcache` 只读取用，不修改、不进备份，读不到就退回 id 尾号。
@@ -34,6 +36,9 @@
 - 恢复设置前会做只读审计（JSON 能解析、引用的绝对路径是否存在、疑似密钥提示），高风险设置必须显式加
   `--allow-engine`；YAML 不做语法解析，只做文本级提示。
 - 插件备份只含 profile 登记的非官方原生插件源码；npm 安装的只记 `name@version`，不带文件。
+- `restore --plugins` 会**安装代码**：只有显式指定才执行，装之前拒绝缺补丁/缺入口的包，
+  同名默认跳过，失败回滚 profile 文件。`--allow-engine` 是显式风险接受，会写一条精确版本的豁免记录。
+  npm 插件按 `name@version` 交给 `dsh plugin add` 联网安装，**不校验 integrity**（本版本不解析 lockfile）。
 - 工作区备份是**选择性**的：文件名命中 `.env`、`*.pem`、`*.key`、`id_rsa*`、`*.p12`、`*credential*`、`*token*`
   的文件默认不打包（`.env.example/.sample/.template` 例外），要显式 `--include-sensitive` 才包含；
   内容命中（`sk-`、`Bearer`、`token=`、高熵串）只告警、不排除。工作区里的 `.git/` 默认打包，
@@ -59,6 +64,12 @@
 | 工作区边界 | `lib/core/workspace.mjs` | 拒绝 `/`、`/proc`、`/sys`、`/dev`、`/data`、`/sdcard`、`$DSH_HOME` 与共享备份目录；符号链接不跟随；不越过 `$DSH_HOME`/共享目录（即使工作区把它们包在里面） |
 | 工作区敏感文件 | `lib/core/workspace.mjs` `matchesSensitiveName` | 文件名命中默认排除，`--include-sensitive` 才包含；内容命中只告警 |
 | 插件包边界 | `lib/core/plugins.mjs` | 只备 profile 登记且带 `dshGo` 的非官方插件；包外符号链接不跟随；`safeName` 是单段路径名；`dsh.bundle.patch` / `main` 缺失的包标 `restorable: false` |
+| 插件安装目标（不可信归档） | `lib/core/plugin-restore.mjs` `pluginTargetPath` | 落点只由 manifest 的 `safeName` 决定（必须是不含 `/` 的安全路径段）；`sourcePath`/`source`/`originalPath` 只用于展示，不参与拼路径 |
+| 插件安装前预检 | `lib/core/plugin-restore.mjs` `checkStagedPlugin` | 在**解出来的副本**里重新检查 `package.json`、`dsh.bundle.patch` 与 `main` 入口：`dsh plugin add` 对缺补丁的包会装成普通依赖并退出 0，装之前就要拒绝 |
+| 插件同名冲突 | `lib/core/plugin-restore.mjs` `planPluginTarget` | 目标目录已存在或 profile 已登记该包时默认跳过；`--force` 先把旧目录改名为 `<名>.bak-<时间>` 再装，不原地覆盖；`--allow-oversize` 不能代替 `--force` |
+| 插件安装回滚 | `lib/core/plugin-restore.mjs` `saveProfileState` / `rollbackPluginInstall` | 安装前把 `package.json`、`pnpm-lock.yaml` 复制到 `rollback/<restoreId>/`；失败时删半装目录、`.bak` 改回原位、按字节还原这两个文件、删 `node_modules/<包名>` 链接 |
+| 插件版本豁免 | `bin/dshgo-backup.mjs` `restorePluginSelection` | `engines.dsh` 不匹配默认拒绝；只有显式 `--allow-engine` 才调用 `dsh plugin allow-version <包>@<版本> --dsh-version <当前> --accept-risk`，豁免只对这一个精确版本生效 |
+| 插件安装是显式动作 | `bin/dshgo-backup.mjs` + 面板 | `--plugins` 默认 `none`，`--all` 也不含插件；面板「全部恢复」不装插件，装回必须逐项点两次 |
 | 导出规模 | `bin/dshgo-backup.mjs` + `lib/core/workspace.mjs` | 单文件 1 GB、整包 20 万文件 / 20 GB，开跑前按整包合计预检；`--allow-oversize` 才放行 |
 | 执行归档内容 | — | 从不 `source` / `require` / `eval` 归档里的内容 |
 

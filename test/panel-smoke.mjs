@@ -3,7 +3,7 @@
 // and check that the CLI copy under runtime/<version> does the real work.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { encodeLog } from '../lib/core/session.mjs'
@@ -96,6 +96,9 @@ while (Date.now() < deadline) {
 assert.ok(status, 'status written')
 assert.equal(status.state, 'done', `backup state: ${status.state} ${status.error ?? ''}`)
 assert.equal(status.id.startsWith('2026') || /-export-/.test(status.id), true, 'job id came back')
+
+/** A job that reached a terminal state (done or partial) counts as finished. */
+const TEMPORAL_OK = (job) => job.state === 'done' || job.state === 'partial'
 
 async function waitForJob(kind, afterIso) {
   const until = Date.now() + 30000
@@ -284,6 +287,9 @@ assert.ok(settingsJob.result.settings.restored >= 1, 'settings were restored')
 
 const exportSession = registered.handlers['export-session']({ sessionId: id })
 assert.equal(typeof exportSession.toast, 'string')
+// wait for it: a running job holds the lock, and the next section exports again
+const exportSessionJob = await waitForJob('export-session')
+assert.ok(TEMPORAL_OK(exportSessionJob), `export-session finished: ${exportSessionJob.state}`)
 
 // a corrupt sidecar timestamp must not take the whole picker down
 const extremeSidecar = JSON.parse(readFileSync(sidecarFile, 'utf8'))
@@ -317,6 +323,126 @@ assert.ok(staleView.includes('进程已退出'), 'dead job is reported as interr
 const staleStatus = JSON.parse(readFileSync(join(HOME, 'dsh-go-backup', 'jobs', staleJob, 'status.json'), 'utf8'))
 assert.equal(staleStatus.state, 'failed', 'status file repaired on disk too')
 
+// --- plugin restore entry (phase H) ----------------------------------------
+// A fake `dsh` on PATH: the CLI shells out to `dsh plugin add`, and the smoke
+// test must see that call without touching a real profile.
+const stubDir = join(tmpdir(), `dshgo-smoke-stub-${process.pid}`)
+const stubLog = join(stubDir, 'calls.log')
+mkdirSync(stubDir, { recursive: true })
+writeFileSync(join(stubDir, 'dsh'), `#!/bin/sh\nprintf '%s\\n' "$*" >> "${stubLog}"\nexit 0\n`)
+chmodSync(join(stubDir, 'dsh'), 0o755)
+process.env.PATH = `${stubDir}:/usr/local/bin:/usr/bin:/bin`
+const stubCalls = () => (existsSync(stubLog) ? readFileSync(stubLog, 'utf8').split('\n').filter(Boolean) : [])
+
+const pluginSrc = join(tmpdir(), `dshgo-smoke-plugin-${process.pid}`)
+const profileDir = join(HOME, 'profiles', 'web')
+function writeSmokePlugin(name) {
+  mkdirSync(join(pluginSrc, name, 'lib'), { recursive: true })
+  writeFileSync(join(pluginSrc, name, 'package.json'), JSON.stringify({
+    name,
+    version: '0.3.0',
+    type: 'module',
+    main: 'lib/index.js',
+    dsh: { bundle: { patch: './cordis.patch.yml' } },
+    engines: { dsh: '>=0.2.1-rc.2 <0.3.0-0', node: '>=22.15.0' },
+    dshGo: { v: 1, contributes: { panels: [{ id: `${name}-panel` }] } },
+  }, null, 2))
+  writeFileSync(join(pluginSrc, name, 'lib', 'index.js'), 'export const name = 1\n')
+  writeFileSync(join(pluginSrc, name, 'cordis.patch.yml'), 'patch: "1.0.0"\n')
+}
+function registerSmokePlugins(names) {
+  mkdirSync(profileDir, { recursive: true })
+  const dependencies = {}
+  for (const name of names) dependencies[name] = `link:${join(pluginSrc, name)}`
+  writeFileSync(join(profileDir, 'package.json'), JSON.stringify({
+    name: 'dsh-profile-web',
+    private: true,
+    dsh: { profile: { bundles: names } },
+    dependencies,
+  }, null, 2))
+}
+function exportWithPlugins() {
+  execFileSync(process.execPath, [new URL('../bin/dshgo-backup.mjs', import.meta.url).pathname, 'export', '--with', 'sessions,plugins', '--dsh-home', HOME, '--json'], {
+    encoding: 'utf8',
+    env: { ...process.env, DSHGO_PERSISTENT_DIR: process.env.DSHGO_PERSISTENT_DIR },
+  })
+}
+const panelRows = () => registered.panels.backup.view({}, { locale: 'zh-CN' }).children
+  .filter((node) => node.type === 'list')
+  .flatMap((node) => node.items)
+const pluginRowOf = () => panelRows().find((item) => item.action?.id === 'installPlugin')
+
+writeSmokePlugin('local-smoke')
+registerSmokePlugins(['local-smoke'])
+exportWithPlugins()
+// a reinstall looks like this: the archive knows the plugin, the profile does not
+rmSync(profileDir, { recursive: true, force: true })
+
+// the sidecar has to carry enough for the panel to say "已存在" before anything runs
+const smokeStore = join(process.env.DSHGO_PERSISTENT_DIR, 'backups')
+const smokeTars = readdirSync(smokeStore).filter((name) => name.endsWith('.tar')).sort()
+const smokeSidecar = JSON.parse(readFileSync(join(smokeStore, smokeTars[smokeTars.length - 1].replace(/\.tar$/, '.json')), 'utf8'))
+assert.equal(smokeSidecar.plugins.length, 1, 'the sidecar lists the plugin')
+assert.equal(smokeSidecar.plugins[0].safeName, 'local-smoke')
+assert.equal(smokeSidecar.plugins[0].restorable, true)
+
+registered.panels.backup.actions.pick({}, { value: { index: '0' } })
+const pluginEntry = panelRows().find((item) => item.action === 'openPlugins')
+assert.ok(pluginEntry, 'an archive with plugins offers 恢复插件')
+assert.equal(pluginEntry.title, '恢复插件')
+assert.match(pluginEntry.subtitle, /1 个/)
+
+const openedPlugins = registered.panels.backup.actions.openPlugins()
+assert.equal(openedPlugins.refresh, true)
+const pluginViewJson = JSON.stringify(registered.panels.backup.view({}, { locale: 'zh-CN' }))
+assert.ok(pluginViewJson.includes('恢复插件'), 'plugin view rendered')
+assert.ok(pluginViewJson.length < 32768, 'plugin view stays inside the size budget')
+const firstPluginRow = pluginRowOf()
+assert.ok(firstPluginRow, 'plugin row painted')
+assert.equal(firstPluginRow.title, 'local-smoke')
+assert.match(firstPluginRow.subtitle, /本地源码/)
+assert.equal(/已存在/.test(firstPluginRow.subtitle), false, 'no conflict before the payload is installed')
+
+// one tap arms; only the second one installs
+const armedPlugin = registered.panels.backup.actions.installPlugin({}, { value: firstPluginRow.action.args })
+assert.match(armedPlugin.toast, /再点一次/)
+assert.match(pluginRowOf().subtitle, /再点一次/, 'the armed row says so')
+assert.equal(stubCalls().length, 0, 'arming installs nothing')
+
+const pluginStartedAt = new Date().toISOString()
+const installTap = registered.panels.backup.actions.installPlugin({}, { value: firstPluginRow.action.args })
+assert.equal(typeof installTap.toast, 'string')
+const installJob = await waitForJob('restore', pluginStartedAt)
+assert.equal(installJob.state, 'done', `plugin install job: ${installJob.state} ${installJob.error ?? ''}`)
+assert.equal(installJob.result.plugins.installed, 1)
+assert.ok(existsSync(join(HOME, 'dsh-go', 'plugins', 'local-smoke', 'package.json')), 'plugin payload installed')
+assert.ok(stubCalls().some((line) => /^plugin --profile web add /.test(line)), 'dsh plugin add ran')
+
+// now the payload exists: the row must say so instead of offering a silent relink
+assert.match(pluginRowOf().subtitle, /已存在 · 将跳过/)
+const refusedInstall = registered.panels.backup.actions.installPlugin({}, { value: pluginRowOf().action.args })
+assert.equal(refusedInstall.toast, '已存在同名插件，默认跳过')
+registered.panels.backup.actions.closePlugins()
+assert.ok(JSON.stringify(registered.panels.backup.view({}, { locale: 'zh-CN' })).includes('备份数量'), 'back from the plugin view')
+
+// 全部恢复 must not install plugins: it is a data restore, not a code change
+writeSmokePlugin('local-second')
+registerSmokePlugins(['local-smoke', 'local-second'])
+exportWithPlugins()
+rmSync(profileDir, { recursive: true, force: true })
+registered.panels.backup.actions.pick({}, { value: { index: '0' } })
+const callsBeforeFull = stubCalls().length
+const fullStartedAt = new Date().toISOString()
+const fullStart = registered.panels.backup.actions.restoreNow({}, { value: { confirmed: true } })
+assert.equal(typeof fullStart.toast, 'string')
+const fullJob = await waitForJob('restore', fullStartedAt)
+assert.ok(fullJob.result, `full restore finished: ${fullJob.state} ${fullJob.error ?? ''}`)
+assert.equal(existsSync(join(HOME, 'dsh-go', 'plugins', 'local-second')), false, '全部恢复 installs no plugin')
+assert.equal(stubCalls().length, callsBeforeFull, 'no dsh call from 全部恢复')
+assert.ok(fullJob.result.needRestart.some((line) => line.includes('插件')), 'the uninstalled payload is warned about')
+
+rmSync(stubDir, { recursive: true, force: true })
+rmSync(pluginSrc, { recursive: true, force: true })
 rmSync(HOME, { recursive: true, force: true })
 rmSync(process.env.DSHGO_PERSISTENT_DIR, { recursive: true, force: true })
 console.log('panel smoke test passed')

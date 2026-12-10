@@ -15,6 +15,7 @@ import { ALLOWED_PREFIXES, ARCHIVE_ROOTS, MAX_MANIFEST_BYTES, assertManifest, cr
 import { rebuildIndex, scanArchiveDir, sidecarSummary } from '../lib/core/report.mjs'
 import { WORKSPACE_MAX_BYTES, WORKSPACE_MAX_FILES, checkEntryBudget, checkWorkspaceLimits, collectWorkspaceFiles, discoverWorkspaces, matchesSensitiveName, placeWorkspace, planWorkspaceTarget, restorableWorkspaceTarget, restoreWorkspaceFiles, selectWorkspacesForRestore, spaceNeeds } from '../lib/core/workspace.mjs'
 import { allocateSafeName, collectPluginFiles, pluginBundleProblem, safePluginName } from '../lib/core/plugins.mjs'
+import { PLUGIN_INSTALL_TIMEOUT_MS, compareDshVersions, parseDshVersion, satisfiesDshRange } from '../lib/core/plugin-restore.mjs'
 
 const CLI = new URL('../bin/dshgo-backup.mjs', import.meta.url).pathname
 const SOURCE_PLUGIN = fileURLToPath(new URL('..', import.meta.url))
@@ -50,25 +51,65 @@ async function testAsync(name, fn) {
   }
 }
 
-function cli(args, dshHome) {
+function cli(args, dshHome, extraEnv = {}) {
   const out = execFileSync(process.execPath, [CLI, ...args, '--dsh-home', dshHome, '--json'], {
     encoding: 'utf8',
-    env: { ...process.env, DSHGO_PERSISTENT_DIR: process.env.DSHGO_PERSISTENT_DIR },
+    env: { ...process.env, DSHGO_PERSISTENT_DIR: process.env.DSHGO_PERSISTENT_DIR, ...extraEnv },
   })
   return JSON.parse(out)
 }
 
-function cliFail(args, dshHome) {
+function cliFail(args, dshHome, extraEnv = {}) {
   try {
     execFileSync(process.execPath, [CLI, ...args, '--dsh-home', dshHome, '--json'], {
       encoding: 'utf8',
       stdio: 'pipe',
-      env: { ...process.env, DSHGO_PERSISTENT_DIR: process.env.DSHGO_PERSISTENT_DIR },
+      env: { ...process.env, DSHGO_PERSISTENT_DIR: process.env.DSHGO_PERSISTENT_DIR, ...extraEnv },
     })
     return null
   } catch (error) {
     return JSON.parse(String(error.stdout))
   }
+}
+
+/**
+ * A fake `dsh` on PATH: records its argv, optionally corrupts a file the way a
+ * half-finished `dsh plugin add` would, then exits with the scripted code.
+ * Never touches a real profile — DSH_HOME is the temp home of the test.
+ */
+function stubDsh({ exit = 0, corrupt = null, marker = '{"broken":true}\n', mkdir: makeDir = null } = {}) {
+  const dir = join(ROOT, `stub-bin-${stubDsh.count++}`)
+  mkdirSync(dir, { recursive: true })
+  const log = join(dir, 'calls.log')
+  const lines = [
+    '#!/bin/sh',
+    `printf '%s\\n' "$*" >> "${log}"`,
+  ]
+  if (corrupt !== null) lines.push(`printf '%s' '${marker.replace(/'/g, "'\\''")}' > "${corrupt}"`)
+  if (makeDir !== null) lines.push(`mkdir -p "${makeDir}"`)
+  lines.push(`exit ${exit}`)
+  writeFileSync(join(dir, 'dsh'), `${lines.join('\n')}\n`)
+  chmodSync(join(dir, 'dsh'), 0o755)
+  return {
+    dir,
+    log,
+    // /usr/bin:/bin stay on PATH: the CLI itself still needs `tar`
+    env: { PATH: `${dir}:/usr/local/bin:/usr/bin:/bin` },
+    calls() {
+      if (!existsSync(log)) return []
+      return readFileSync(log, 'utf8').split('\n').filter(Boolean)
+    },
+  }
+}
+stubDsh.count = 0
+
+/** Put an exported archive (and its sidecar) where restore will look for it. */
+function placeArchive(home, exp) {
+  mkdirSync(privateArchives(home), { recursive: true })
+  const dest = join(privateArchives(home), exp.result.name)
+  copyFileSync(exp.result.archive, dest)
+  copyFileSync(exp.result.archive.replace(/\.tar$/, '.json'), dest.replace(/\.tar$/, '.json'))
+  return exp.result.name
 }
 
 function writeSession(home, { id, cwd, events, isSeeded = false, parentSession, origin, agentPreset = 'standard' }) {
@@ -150,6 +191,7 @@ function makeNativePlugin(dir, {
   patch = './cordis.patch.yml',
   writePatch = true,
   dependencies,
+  enginesDsh = '>=0.2.1-rc.2 <0.3.0-0',
 } = {}) {
   rmSync(dir, { recursive: true, force: true })
   mkdirSync(join(dir, 'lib'), { recursive: true })
@@ -160,7 +202,7 @@ function makeNativePlugin(dir, {
     type: 'module',
     main: 'lib/index.js',
     dsh: { bundle: { patch } },
-    engines: { dsh: '>=0.2.1-rc.2 <0.3.0-0', node: '>=22.15.0' },
+    engines: { dsh: enginesDsh, node: '>=22.15.0' },
     dshGo: {
       v: 1,
       title: { zh: name, en: name },
@@ -2490,6 +2532,243 @@ test('info reports discoverable native plugins', () => {
   const info = cli(['info'], home)
   assert.equal(info.result.plugins, 1)
   assert.deepEqual(info.result.pluginNames, ['local-info'])
+})
+
+// --- plugin restore (phase H) ----------------------------------------------
+
+/**
+ * A home that backed up one local plugin, plus a second "fresh" home holding a
+ * copy of that archive in its private dir — the reinstall shape a restore sees.
+ */
+function pluginArchiveFixture({ tag, plugin = {}, patchHome = null }) {
+  const from = freshHome(`plug-h-from-${tag}`)
+  const src = join(ROOT, `plug-h-src-${tag}`)
+  makeNativePlugin(src, { name: 'local-thing', version: '1.0.0', panels: [`thing-${tag}`], ...plugin })
+  writePluginProfile(from, 'web', { dependencies: { 'local-thing': `link:${src}` }, bundles: ['local-thing'] })
+  // sessions travel too, so a plain restore of the same archive still has work
+  const exp = cli(['export', '--with', 'sessions,plugins', '--no-mirror'], from)
+  const home = freshHome(`plug-h-to-${tag}`)
+  if (patchHome !== null) patchHome(home)
+  return { from, src, home, name: placeArchive(home, exp), exp }
+}
+
+test('restore --plugins installs a local plugin and calls dsh plugin add', () => {
+  const { home, name } = pluginArchiveFixture({ tag: 'basic' })
+  const stub = stubDsh()
+  const res = cli(['restore', name, '--plugins', 'auto', '--session', 'none', '--settings', 'none'], home, stub.env)
+  assert.equal(res.ok, true)
+  const target = join(home, 'dsh-go', 'plugins', 'local-thing')
+  for (const rel of ['package.json', 'lib/index.js', 'cordis.patch.yml']) {
+    assert.ok(existsSync(join(target, rel)), `missing restored ${rel}`)
+  }
+  const calls = stub.calls()
+  assert.equal(calls.length, 1, 'one add call')
+  assert.match(calls[0], /^plugin --profile web add /)
+  assert.ok(calls[0].includes(target), 'add points at the restored copy')
+  const row = res.result.report.plugins[0]
+  assert.equal(row.action, 'installed')
+  assert.equal(row.name, 'local-thing')
+  assert.equal(row.version, '1.0.0')
+  assert.equal(row.targetPath, target)
+  assert.equal(res.result.report.sessions.length, 0, 'plugin-only restore writes no sessions')
+  const status = latestStatus(backupLayout(home))
+  assert.equal(status.state, 'done')
+  assert.equal(status.result.plugins.installed, 1)
+})
+
+test('an existing plugin directory is skipped unless --force renames it aside', () => {
+  const { home, name } = pluginArchiveFixture({ tag: 'conflict' })
+  const target = join(home, 'dsh-go', 'plugins', 'local-thing')
+  mkdirSync(target, { recursive: true })
+  writeFileSync(join(target, 'OLD.md'), 'old\n')
+  const stub = stubDsh()
+
+  const skipped = cli(['restore', name, '--plugins', 'auto', '--session', 'none', '--settings', 'none'], home, stub.env)
+  assert.equal(skipped.result.report.plugins[0].action, 'skipped')
+  assert.match(skipped.result.report.plugins[0].reason, /已存在/)
+  assert.equal(stub.calls().length, 0, 'no add for a plugin that already exists')
+  assert.ok(existsSync(join(target, 'OLD.md')), 'the existing copy is untouched')
+
+  // --allow-oversize is about size limits, never about conflicts
+  const oversized = cli(['restore', name, '--plugins', 'auto', '--session', 'none', '--settings', 'none', '--allow-oversize'], home, stub.env)
+  assert.equal(oversized.result.report.plugins[0].action, 'skipped')
+  assert.equal(stub.calls().length, 0, '--allow-oversize does not overwrite')
+
+  const forced = cli(['restore', name, '--plugins', 'auto', '--session', 'none', '--settings', 'none', '--force'], home, stub.env)
+  const row = forced.result.report.plugins[0]
+  assert.equal(row.action, 'installed')
+  assert.ok(row.backupPath !== null && existsSync(join(row.backupPath, 'OLD.md')), 'old dir kept as .bak')
+  assert.equal(existsSync(join(target, 'OLD.md')), false, 'new copy in place')
+  assert.equal(stub.calls().length, 1)
+})
+
+test('a plugin already registered in a profile is skipped without --force', () => {
+  const { home, name } = pluginArchiveFixture({
+    tag: 'registered',
+    patchHome: (target) => writePluginProfile(target, 'web', {
+      dependencies: { 'local-thing': 'link:/nonexistent/local-thing' },
+      bundles: ['local-thing'],
+    }),
+  })
+  const stub = stubDsh()
+  const res = cli(['restore', name, '--plugins', 'auto', '--session', 'none', '--settings', 'none'], home, stub.env)
+  const row = res.result.report.plugins[0]
+  assert.equal(row.action, 'skipped')
+  assert.match(row.reason, /已存在|已登记/)
+  assert.equal(stub.calls().length, 0)
+})
+
+test('an unrestorable plugin is skipped with a reason and marks the task partial', () => {
+  const { home, name, exp } = pluginArchiveFixture({ tag: 'broken', plugin: { writePatch: false } })
+  assert.equal(exp.result.plugins[0].restorable, false)
+  const stub = stubDsh()
+  const res = cli(['restore', name, '--plugins', 'auto', '--session', 'none', '--settings', 'none'], home, stub.env)
+  const row = res.result.report.plugins[0]
+  assert.equal(row.action, 'skipped')
+  assert.match(row.reason, /不可恢复/)
+  assert.equal(stub.calls().length, 0)
+  assert.equal(latestStatus(backupLayout(home)).state, 'partial')
+})
+
+test('--plugins rejects names the archive does not have', () => {
+  const { home, name } = pluginArchiveFixture({ tag: 'unknown' })
+  const bad = cliFail(['restore', name, '--plugins', 'nope', '--session', 'none', '--settings', 'none'], home)
+  assert.equal(bad.exitCode, 3)
+  assert.match(bad.error, /插件/)
+  // naming an unrestorable plugin is a usage error, not a silent partial
+  const { home: brokenHome, name: brokenName } = pluginArchiveFixture({ tag: 'unknown2', plugin: { writePatch: false } })
+  const named = cliFail(['restore', brokenName, '--plugins', 'local-thing', '--session', 'none', '--settings', 'none'], brokenHome)
+  assert.equal(named.exitCode, 3)
+  assert.match(named.error, /不可恢复/)
+})
+
+test('plugins are opt-in: a plain restore leaves the plugin payload alone', () => {
+  const { home, name } = pluginArchiveFixture({ tag: 'optin' })
+  const stub = stubDsh()
+  const res = cli(['restore', name, '--session', 'all'], home, stub.env)
+  assert.equal(existsSync(join(home, 'dsh-go', 'plugins', 'local-thing')), false)
+  assert.equal(stub.calls().length, 0)
+  assert.ok(res.result.report.warnings.some((line) => line.includes('插件')), 'the skipped plugin payload is named')
+})
+
+test('a shared-store archive is refused for plugins too until it is imported', () => {
+  const { from, exp } = pluginArchiveFixture({ tag: 'shared' })
+  const sharedCopy = join(ROOT, 'plug-h-shared-copy.tar')
+  copyFileSync(exp.result.archive, sharedCopy)
+  const refused = cliFail(['restore', sharedCopy, '--plugins', 'auto', '--session', 'none', '--settings', 'none'], from)
+  assert.equal(refused.exitCode, 3)
+  assert.match(refused.error, /import/)
+})
+
+test('a failed dsh plugin add rolls the profile back and removes the partial install', () => {
+  const { home, name } = pluginArchiveFixture({ tag: 'rollback' })
+  const profileDir = writePluginProfile(home, 'web', { dependencies: {}, bundles: [] })
+  const profilePkg = join(profileDir, 'package.json')
+  const lockfile = join(profileDir, 'pnpm-lock.yaml')
+  writeFileSync(lockfile, 'lockfileVersion: 9\n')
+  const beforePkg = readFileSync(profilePkg)
+  const beforeLock = readFileSync(lockfile)
+  const linkPath = join(profileDir, 'node_modules', 'local-thing')
+  const stub = stubDsh({ exit: 1, corrupt: profilePkg, mkdir: linkPath })
+  const res = cli(['restore', name, '--plugins', 'auto', '--session', 'none', '--settings', 'none'], home, stub.env)
+  const row = res.result.report.plugins[0]
+  assert.equal(row.action, 'failed')
+  assert.ok(row.reason.length > 0)
+  assert.deepEqual(readFileSync(profilePkg), beforePkg, 'profile package.json restored')
+  assert.deepEqual(readFileSync(lockfile), beforeLock, 'lockfile restored')
+  assert.equal(existsSync(linkPath), false, 'half-written node_modules link removed')
+  assert.equal(existsSync(join(home, 'dsh-go', 'plugins', 'local-thing')), false, 'target dir removed')
+  assert.equal(latestStatus(backupLayout(home)).state, 'partial')
+})
+
+test('a failed add over --force also puts the previous plugin directory back', () => {
+  const { home, name } = pluginArchiveFixture({ tag: 'rollback-force' })
+  const profileDir = writePluginProfile(home, 'web', { dependencies: {}, bundles: [] })
+  const target = join(home, 'dsh-go', 'plugins', 'local-thing')
+  mkdirSync(target, { recursive: true })
+  writeFileSync(join(target, 'OLD.md'), 'old\n')
+  const stub = stubDsh({ exit: 1 })
+  const res = cli(['restore', name, '--plugins', 'auto', '--session', 'none', '--settings', 'none', '--force'], home, stub.env)
+  assert.equal(res.result.report.plugins[0].action, 'failed')
+  assert.ok(existsSync(join(target, 'OLD.md')), 'the previous copy is back in place')
+  assert.equal(existsSync(join(target, 'package.json')), false, 'the failed copy is gone')
+  assert.equal(stub.calls().length, 1)
+  assert.ok(existsSync(join(profileDir, 'package.json')))
+})
+
+test('a missing dsh command fails clearly rather than half-installing', () => {
+  const { home, name } = pluginArchiveFixture({ tag: 'nodsh' })
+  const res = cli(['restore', name, '--plugins', 'auto', '--session', 'none', '--settings', 'none'], home, { PATH: '/usr/bin:/bin' })
+  const row = res.result.report.plugins[0]
+  assert.equal(row.action, 'failed')
+  assert.match(row.reason, /dsh/)
+  assert.equal(existsSync(join(home, 'dsh-go', 'plugins', 'local-thing')), false, 'nothing half-installed')
+})
+
+test('engines.dsh mismatch refuses to install and --allow-engine writes the exemption first', () => {
+  const { home, name } = pluginArchiveFixture({
+    tag: 'engines',
+    plugin: { version: '2.0.0', enginesDsh: '>=99.0.0' },
+  })
+  const stub = stubDsh()
+  const base = ['restore', name, '--plugins', 'auto', '--session', 'none', '--settings', 'none', '--dsh-version', '0.2.2-rc.1']
+  const refused = cli(base, home, stub.env)
+  assert.equal(refused.result.report.plugins[0].action, 'failed')
+  assert.match(refused.result.report.plugins[0].reason, /engines/)
+  assert.equal(stub.calls().length, 0, 'no install attempt for an incompatible engine')
+
+  const allowed = cli([...base, '--allow-engine'], home, stub.env)
+  assert.equal(allowed.result.report.plugins[0].action, 'installed')
+  const calls = stub.calls()
+  assert.equal(calls.length, 2, 'allow-version then add')
+  assert.match(calls[0], /^plugin --profile web allow-version local-thing@2\.0\.0 --dsh-version 0\.2\.2-rc\.1 --accept-risk$/)
+  assert.match(calls[1], /^plugin --profile web add /)
+})
+
+test('an npm plugin is installed by exact version instead of from the archive', () => {
+  const from = freshHome('plug-npm-restore')
+  const profile = writePluginProfile(from, 'web', { dependencies: { 'npm-thing': '^1.4.0' }, bundles: ['npm-thing'] })
+  // pnpm links the store into node_modules; a plain directory is the same shape
+  makeNativePlugin(join(profile, 'node_modules', 'npm-thing'), { name: 'npm-thing', version: '1.4.2', panels: ['npm'] })
+  const exp = cli(['export', '--with', 'plugins', '--no-mirror'], from)
+  assert.equal(exp.result.plugins[0].kind, 'npm')
+
+  const home = freshHome('plug-npm-restore-to')
+  const name = placeArchive(home, exp)
+  const stub = stubDsh()
+  const res = cli(['restore', name, '--plugins', 'auto', '--session', 'none', '--settings', 'none'], home, stub.env)
+  const row = res.result.report.plugins[0]
+  assert.equal(row.action, 'installed')
+  assert.equal(row.kind, 'npm')
+  assert.equal(row.files, 0, 'nothing is copied out of the archive')
+  const calls = stub.calls()
+  assert.equal(calls.length, 1)
+  assert.match(calls[0], /^plugin --profile web add npm-thing@1\.4\.2$/)
+  assert.equal(existsSync(join(home, 'dsh-go', 'plugins', 'npm-thing')), false)
+})
+
+test('engines.dsh ranges are compared leniently and an unknown range never blocks', () => {
+  assert.equal(satisfiesDshRange('>=0.2.1-rc.2 <0.3.0-0', '0.2.2-rc.1'), true)
+  assert.equal(satisfiesDshRange('>=0.2.1-rc.2 <0.3.0-0', '0.3.0-0'), false)
+  assert.equal(satisfiesDshRange('>=0.2.1-rc.2 <0.3.0-0', '0.3.0'), false)
+  assert.equal(satisfiesDshRange('^0.2.1', '0.2.9'), true)
+  assert.equal(satisfiesDshRange('^0.2.1', '0.3.0'), false)
+  assert.equal(satisfiesDshRange('~1.4.0', '1.4.9'), true)
+  assert.equal(satisfiesDshRange('~1.4.0', '1.5.0'), false)
+  assert.equal(satisfiesDshRange('*', '0.0.1'), true)
+  // unreadable range, unknown installed version: the check stands aside and
+  // `dsh plugin add` decides (S2)
+  assert.equal(satisfiesDshRange('not a range', '0.2.2-rc.1'), null)
+  assert.equal(satisfiesDshRange('>=0.2.0', 'unknown'), null)
+  assert.equal(satisfiesDshRange(undefined, '0.2.2-rc.1'), null)
+  // prerelease ordering: 0.3.0-0 < 0.3.0, and 0.2.2-rc.1 < 0.2.2
+  assert.equal(compareDshVersions(parseDshVersion('0.3.0-0'), parseDshVersion('0.3.0')), -1)
+  assert.equal(compareDshVersions(parseDshVersion('0.2.2-rc.1'), parseDshVersion('0.2.2')), -1)
+  assert.equal(compareDshVersions(parseDshVersion('0.2.2-rc.1'), parseDshVersion('0.2.2-rc.2')), -1)
+  assert.equal(compareDshVersions(parseDshVersion('v0.2.2'), parseDshVersion('0.2.2')), 0)
+  assert.equal(parseDshVersion('0.2'), null, 'a partial version is not comparable')
+  // a phone's first install of a package with dependencies can take minutes
+  assert.equal(PLUGIN_INSTALL_TIMEOUT_MS, 300000)
 })
 
 rmSync(ROOT, { recursive: true, force: true })
