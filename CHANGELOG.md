@@ -3,7 +3,7 @@
 ## 0.1.30 — 2026-12-10
 
 - 修复真机问题：点「立即备份」后偶尔整页变成「连不上插件」，点「重试」才恢复。原因：范围视图的
-  统计在 invoke 里同步遍历 189 个会话、工作区文件树和插件目录，本机冷缓存实测 **2,434 ms**，
+  统计在 invoke 里同步遍历全部会话、工作区文件树和插件目录，冷缓存实测 **2,434 ms**，
   而桥的 invoke 上限是 **3,000 ms**；超时返回 504，App 就画成加载失败。现在统计移到 worker 线程，
   `backupNow` 立即返回（实测 4.6 ms），范围视图先显示「统计中」，算好后自动刷新；结果缓存 5 分钟，
   每次任务结束（备份/恢复/装插件）失效重算，引擎启动 2.5 秒后预热。
@@ -13,10 +13,10 @@
 
 ## 0.1.29 — 2026-12-10
 
-- 修复（真机反馈第 1 条）：「恢复说明」整页把 50 多行文本逐行铺开，被 App 截断（「还有 13 项没有显示」），
+- 修复（真机反馈）：「恢复说明」整页把 50 多行文本逐行铺开，被 App 截断（「还有 13 项没有显示」），
   连页尾的「返回」一起被挤出屏幕。现在只列 4 条速查（装回插件 / 恢复会话 / 恢复工作区 / 设置与凭据），
   加一行「复制完整说明」（副标题是文件路径），页尾固定有「返回」；全文走剪贴板。
-- 状态行按要求改为**只在进行中显示**（真机反馈第 2 条）。任务完成或失败后，同一行再出现一次，
+- 状态行按要求改为**只在进行中显示**（真机反馈）。任务完成或失败后，同一行再出现一次，
   约 12 秒后自动刷新收起；15 分钟以前的旧结果不再重播（引擎重启也不会把昨天的「完成」翻出来）。
 - 清理：删掉 12-10 21:53 那次测试恢复的目录、任务记录和登记记忆；恢复说明页的截断上限常量
   `NOTE_MAX_LINES` 随旧渲染一起删除。
@@ -37,7 +37,7 @@
 
 ## 0.1.27 — 2026-12-10
 
-- 恢复后**自动加入工作区列表**（真机反馈第 2 条）：恢复任务结束时，面板对 `workspacePaths` 里的
+- 恢复后**自动加入工作区列表**（真机反馈）：恢复任务结束时，面板对 `workspacePaths` 里的
   每个目录调用宿主引擎的 `ctx.workspaceRegistry.create(path)` —— 与 App 自己「添加工作区」是同一个
   服务，App 通过 `workspace/follow` 实时刷新，**不需要手改 `storages/workspace.json`**。
   `create` 幂等：重复恢复或再打开面板都不会多出一行。
@@ -79,7 +79,7 @@
   另显示预计总量和「疑似敏感文件 N 个默认不备份」。首次默认勾会话 + 设置（旧版行为），
   之后把选择记在 `$DSH_HOME/dsh-go-backup/panel.json`（本机状态，不进归档）；全不勾会提示至少选一项；
   读不懂的多选事件保持原选择，不会静默清空（多选回传 `{ values: [...] }`，也兼容数组与单值）。
-  估算在打开视图时算一次（真实数据约 1 s：198 会话 / 2 工作区 / 2 插件），点勾选框不再重扫；
+  估算在打开视图时算一次（真实数据约 1 s，全量会话 / 工作区 / 插件），点勾选框不再重扫；
   工作区估算有 4 万条目录预算，超出时大小标 `≥`。
 - 面板主界面新增**「全部恢复」**（原来的确认按钮从「恢复所选备份」改名）：等价
   `restore <归档> --all --recover-shared`，即**工作区 → 全部会话 → 默认设置**；插件仍不自动装。
@@ -105,20 +105,20 @@
   条目 `restorable: false` 在 `auto` 下跳过并写明原因、任务记 `partial`；显式点名则直接拒绝。
 - 恢复流程（`lib/core/plugin-restore.mjs`）：先按 `safeName` 定目标 `$DSH_HOME/dsh-go/plugins/<safeName>`
   （只用 `safeName`，manifest 的 `sourcePath`/`source` 只作展示，归档不可信），再在解出的副本里
-  **重新做一次 S2 预检**（`dsh.bundle.patch` 与 `main` 必须在包内，否则 `dsh plugin add` 会装成普通依赖还不报错），
+  **重新做一次预检**（`dsh.bundle.patch` 与 `main` 必须在包内，否则 `dsh plugin add` 会装成普通依赖还不报错），
   然后备份 profile 的 `package.json` / `pnpm-lock.yaml` 到 `rollback/<restoreId>/plugins/<safeName>/`，
   最后复制 + `dsh plugin --profile <profile> add <目录>`。`profile` 取归档里第一个本机存在的 profile，
   都不存在则按记录的名字首次初始化。
-- 同名冲突（S2：`dsh plugin add` 对同名包是静默重链，不会报错）：目标目录已存在、或 profile 已经登记该包
+- 同名冲突（实测：`dsh plugin add` 对同名包是静默重链，不会报错）：目标目录已存在、或 profile 已经登记该包
   → 默认跳过并提示；`--force` 先把旧目录 rename 成 `<name>.bak-<ts>` 再装（`.bak` 不删除）。
   `--allow-oversize` 只管体积，不能当覆盖用。
 - 失败回滚：`add` 非零退出、找不到 `dsh`、超时（**300 s**）或任何复制错误 → 删除半装的目录、
   把 `.bak` 改回原位、还原 `package.json`/`pnpm-lock.yaml` 的字节、删掉 pnpm 可能留在
-  `node_modules/<包名>` 的链接（S2 实测 `plugin remove` 会留），任务记 `partial`，其余插件照常继续。
+  `node_modules/<包名>` 的链接（实测 `plugin remove` 会留），任务记 `partial`，其余插件照常继续。
 - `engines.dsh` 兼容性：按当前 DSH 版本比对（宽松比较，`0.2.2-rc.1` 算进 `>=0.2.1-rc.2 <0.3.0-0`），
   不匹配默认拒绝；`--allow-engine` 先写**精确版本豁免**
   （`dsh plugin allow-version <pkg>@<ver> --dsh-version <当前> --accept-risk`）再 add。
-  范围解析不了或本机版本未知时不做预判，交给 `dsh plugin add` 自己拒绝（S2）。
+  范围解析不了或本机版本未知时不做预判，交给 `dsh plugin add` 自己拒绝。
   新增 `--dsh-version <版本>` 可显式指定比对用的版本（检测不到引擎版本时有用）。
 - `auto` 只在**本机已安装**备份插件自身时跳过（profile 已登记，或 `dsh-go/plugins/<safeName>` 已存在）：
   避免替换正在运行的副本。重装 App 后本机没有它，`auto` 会把它当普通插件装回（换机后不用先手动装插件）；
@@ -152,13 +152,13 @@
   「全部恢复不装插件」的断言。
 - 真机数据（2026-12-10，只读真实 `profiles`/`dsh-go/plugins`/`sessions` 副本 + 临时 `DSH_HOME` + PATH 上的
   stub `dsh`，未写 `/sdcard`、未动真实 profile）：`--with plugins` 0.34 s / 2 插件 / 27 文件；
-  `restore --plugins auto` → `local-agentmemory` 装回、`diff -r` 与真实源码一致、
+  `restore --plugins auto` → 本地插件装回、`diff -r` 与真实源码一致、
   `dsh` 调用正是 `plugin --profile web add <目标>`、自身按旧规则「已在运行」跳过（最终规则改为按安装状态，
   合成测试覆盖）；再恢复一次 → 跳过并提示已存在；
-  `--force` → 旧目录改名为 `local-agentmemory.bak-20261210-184900`；`add` 失败 →
+  `--force` → 旧目录改名为 `<插件目录>.bak-<时间>`；`add` 失败 →
   profile 的 `package.json` 与 `pnpm-lock.yaml` sha256 与恢复前一致、`node_modules` 链接与目标目录清除、
-  任务 `partial`；`--force` + 失败 → 旧目录 `OLD.md` 内容原样回位。含 198 个真实会话的整包
-  （56.8 MB、225 文件）`restore --all` 5 s 写回 198 会话、**没有**安装插件也没有调用 `dsh`。
+  任务 `partial`；`--force` + 失败 → 旧目录 `OLD.md` 内容原样回位。含全部真实会话的整包
+  （56.8 MB、225 文件）`restore --all` 5 s 写回全部会话、**没有**安装插件也没有调用 `dsh`。
   临时目录已清理。
 
 ## 0.1.22 — 2026-12-10
@@ -171,7 +171,7 @@
   npm 安装（版本/区间）只记 `name@version`，不打包文件，恢复时由 `dsh plugin add` 联网安装。
   本地源码默认排除 `node_modules`、`test/`、`.git/`、`tmp/`、缓存与 `*.log`；
   `--include-node-modules` 可把依赖树一起打包。
-- 可恢复性预检（依据阶段 0 的 S2 实测）：`dsh.bundle.patch` 指向的补丁文件与 `main` 入口必须在包内。
+- 可恢复性预检（依据早期实测）：`dsh.bundle.patch` 指向的补丁文件与 `main` 入口必须在包内。
   缺失时源码仍会打包（保住数据），但 manifest 记 `restorable: false` + `problem`，任务 `partial`，
   恢复流程会跳过——`dsh plugin add` 对这类包会装成普通依赖（同名替换还会把它踢出 bundles），仍然退出 0。
 - 去重：同一份备份里两个插件贡献相同的 `panels` / `session.actions` id 时，只保留先登记的那个并告警；
@@ -190,8 +190,8 @@
   拷贝计划（包外符号链接、coverage、执行位）、`info` 计数、插件与工作区共用一个归档；
   v2 畸形 manifest 用例补了 8 条插件字段。
 - 真机数据（只读源码 + 临时 `DSH_HOME`，未写 `/sdcard`）：真实 `profiles` 与 `dsh-go/plugins` →
-  0.34 s、2 个插件（备份插件 22 文件 / 本地记忆 4 文件）、残留 `local-dshgo-backup` 按未登记报出；
-  再叠加真实 197 会话 + 2 个工作区 → 6.74 s、62.6 MB、725 文件，`verify` 通过（插件 2 个）。
+  0.34 s、2 个插件（备份插件 22 文件 / 本地插件 4 文件）、未登记的旧副本按「未登记」报出；
+  再叠加真实会话与工作区 → 6.74 s、62.6 MB、725 文件，`verify` 通过（插件 2 个）。
   归档内无 `.git/`、`test/`、`node_modules`、`*.log` 成员；临时目录已清理。
 
 ## 0.1.21 — 2026-12-10
@@ -212,7 +212,7 @@
 - 命令行：`restore` 的文本输出会打印已恢复设置的说明/告警（合并了多少项、哪些路径不存在），
   `--settings` 的用法示例更新为 `ui,agents,workspace,companion`。
 - 面板：`ENGINE_SETTINGS` 只收 `reload: 'engine'` 的高风险设置，伙伴状态不会被误列进「恢复引擎设置」
-  （它需要自己的入口，排在阶段 I；CLI 与 `--allow-engine` 已可用）。
+  （面板暂未提供入口；CLI 与 `--allow-engine` 已可用）。
 - 测试：合成测试 106 → **111 项全过**，`panel-smoke` 通过。新增 5 项：默认导出含登记表与伙伴状态、
   登记表合并（本地在前、并集、缺失路径标注、无关字段保留、回滚还原）、冷启动直接写入、
   本机登记损坏时拒绝覆盖、伙伴状态往返 + 旧文件进 rollback。
@@ -246,14 +246,14 @@
 - 回滚：覆盖恢复后 `rollback` 会把 `.bak` 还原回原目录；一般恢复则把恢复出的工作区改名为 `<path>.rollback-<时间>`（保留数据，不删除），
   被 `--workspace-overwrite` 覆盖的原目录从 `.bak-<时间>` 还原；恢复记录（台账）新增 `workspaces`。
   新增 phase `restore-workspace`。
-- 面板：版本号与阶段文案同步（`restore-workspace` → 「恢复工作区」）；恢复入口与范围勾选仍留到阶段 I。
+- 面板：版本号与阶段文案同步（`restore-workspace` → 「恢复工作区」）；恢复入口与范围勾选当时尚未提供。
 - 测试：合成测试 89 → **106 项全过**，`panel-smoke` 通过。新增 17 项：四条目标规则、覆盖原子性、
   哈希失败不落盘、`+x` 保留且剥离 setuid、`--workspace-map` 建父目录、`--workspace-dir` 指定落点、兜底目录、原路径不是目录、嵌套跳过与显式恢复、
   `--all` 换机顺序、单类失败不中止、未知 key 拒绝、回滚改名。
 - 真机数据（只读副本，未写 `/sdcard`、未动真实 `DSH_HOME`）：真实仓库副本（189 文件 / 964 KB）导出 0.6 s、
-  恢复 0.97 s，恢复目录与原目录 `diff -r` 一致、执行位零差异；真实 195 会话 + 2 个嵌套工作区
+  恢复 0.97 s，恢复目录与原目录 `diff -r` 一致、执行位零差异；真实会话 + 2 个嵌套工作区
   （`/root/workspace` 与 `/root/workspace/dshgo-backup`）导出 4.1 s / 62.9 MB，
-  `restore --all --workspace-map /root/workspace=/tmp/…` 6.7 s：195 会话全部写回、w2 落到映射目录
+  `restore --all --workspace-map /root/workspace=/tmp/…` 6.7 s：会话全部写回、w2 落到映射目录
   （214 文件，含嵌套仓库 189 文件）、w1 按嵌套规则跳过并写明原因；`tmp/` 与目标同级均无残留。
 - 未做：面板仍跑 `runtime/0.1.15`（下次引擎启动才复制 0.1.20）；低磁盘/ENOSPC 分支仍无自动化用例
   （兜底目录只用注入 `writable` 的纯函数测试覆盖）。
@@ -280,7 +280,7 @@
 - 其它：`export --with sessions,settings,workspace` 决定载荷（默认仍是 sessions,settings，兼容旧行为）；
   `--workspace all|current|<路径,...>`（默认 all）；`info` 增加可发现工作区数与路径，`verify` 输出工作区数。
   v1 包仍可校验/恢复（v1 manifest 没有 `workspaces`，读取时按空数组处理）。
-- 未做：工作区**恢复**在 0.1.20；面板的范围勾选在阶段 I（当前面板的「立即备份」仍只备会话+设置）。
+- 未做：工作区**恢复**在 0.1.20；面板的范围勾选当时尚未提供（当前面板的「立即备份」仍只备会话+设置）。
 
 ## 0.1.18 — 2026-12-10
 

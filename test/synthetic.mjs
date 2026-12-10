@@ -2621,7 +2621,7 @@ test('--include-node-modules opts a plugin dependency tree back in', () => {
 
 test('plugin package names map to safe, unique archive directories', () => {
   assert.equal(safePluginName('@song860/dshgo-backup'), 'song860-dshgo-backup')
-  assert.equal(safePluginName('local-agentmemory'), 'local-agentmemory')
+  assert.equal(safePluginName('my-local-plugin'), 'my-local-plugin')
   assert.equal(safePluginName('../evil'), 'evil')
   assert.equal(safePluginName('@a/b'), 'a-b')
   assert.equal(safePluginName(''), null)

@@ -4,7 +4,7 @@
 [![npm](https://img.shields.io/npm/v/@song860/dshgo-backup)](https://www.npmjs.com/package/@song860/dshgo-backup)
 
 dsh-go 手机 App 的原生插件：备份和恢复**会话**、**主机侧设置**和**工作区文件**，全部装进同一个归档
-（工作区导出从 0.1.19 起、恢复从 0.1.20 起；面板里的范围勾选和恢复工作区入口在阶段 I）。
+（工作区导出从 0.1.19 起、恢复从 0.1.20 起；面板里的范围勾选与「恢复工作区」从 0.1.24 起）。
 
 特点：
 
@@ -160,7 +160,7 @@ node bin/dshgo-backup.mjs export --with sessions,workspace,plugins  # 会话 + �
   - npm 安装（依赖值是版本/区间）：只记 `name@version`，不打包文件，恢复时联网装。
 - **本地源码的排除**：`node_modules`、`test/`、`.git/`、`tmp/`、缓存目录、`*.log`。
   `--include-node-modules` 可把依赖树也带进去（通常没必要，恢复时本来就会装）。
-- **可恢复性预检**（S2）：`dsh.bundle.patch` 指向的补丁文件、`main` 入口必须在包内。
+- **可恢复性预检**：`dsh.bundle.patch` 指向的补丁文件、`main` 入口必须在包内。
   缺了也会打包（保住数据），但 manifest 里标 `restorable: false` 并写原因、任务记 `partial`，
   恢复流程会跳过这类插件。
 - **去重**：同一份备份里两个插件贡献了相同的 `panels` / `session.actions` id 时，
@@ -174,7 +174,7 @@ node bin/dshgo-backup.mjs export --with sessions,workspace,plugins  # 会话 + �
 
 ```sh
 node bin/dshgo-backup.mjs restore <归档> --plugins auto --session none --settings none   # 装回全部可恢复的插件
-node bin/dshgo-backup.mjs restore <归档> --plugins local-agentmemory --session none --settings none
+node bin/dshgo-backup.mjs restore <归档> --plugins <包名> --session none --settings none
 ```
 
 - **落到哪**：`$DSH_HOME/dsh-go/plugins/<safeName>`，然后 `dsh plugin --profile <profile> add <目录>`。
@@ -419,14 +419,14 @@ node bin/dshgo-backup.mjs status [jobId]
 - 工作区内容扫描只覆盖 ≤256 KiB 的常见文本文件（最多 2000 个），大文件或二进制里的密钥不会告警。
 - 设置恢复后需要重启引擎（引擎侧）或重启 App（界面）；设置可以单独恢复（面板两行入口或 `--settings-only`）。
 - 伙伴状态（`companion/state.json`）默认导出但不默认恢复：面板两行入口暂时没有它，要用
-  `--settings companion --allow-engine` 显式恢复（入口排在阶段 I）；工作区登记（`storages/workspace.json`）
+  `--settings companion --allow-engine` 显式恢复（面板暂时没有这一项）；工作区登记（`storages/workspace.json`）
   恢复时按 id 合并，不会丢掉本机已有登记。
 - 凭据不备份：换机后模型渠道要重填 Key。但如果 `AGENTS.md` 或设置文件里手写了 Key，
   备份会原样打包（导出时会给出告警，不会静默）。
 - 跨 DSH 大版本不迁移：会话格式不是 v4 直接拒绝。
 - 共享存储默认路径按平台选（见上表）；如果目标目录不可写，会退化为「只留私有目录 + 告警」，不会静默。
 - 「挑会话」最多列 50 条，更多的用命令行 `--session` 指定。
-- 归档不加密（阶段 2 才考虑）。
+- 归档不加密（后续版本再考虑）。
 
 ## 开发
 
@@ -445,7 +445,7 @@ node test/panel-smoke.mjs    # 插件壳 + CLI 子进程烟测
 
 - 备份**含聊天记录**，写在手机共享存储里，其它应用可能读到；介意就用 `--no-mirror`。
 - 备份**不含**凭据、`.credentials.yaml`、skills、缓存。
-- 归档不加密（阶段 2 才考虑）。
+- 归档不加密（后续版本再考虑）。
 
 ## 相关文档
 
