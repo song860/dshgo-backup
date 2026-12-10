@@ -3,8 +3,8 @@
 [![ci](https://github.com/song860/dshgo-backup/actions/workflows/ci.yml/badge.svg)](https://github.com/song860/dshgo-backup/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/@song860/dshgo-backup)](https://www.npmjs.com/package/@song860/dshgo-backup)
 
-dsh-go 手机 App 的原生插件：备份和恢复**会话**与**主机侧设置**，并把**工作区文件**打进同一个归档
-（工作区导出从 0.1.19 起；恢复在 0.1.20，面板的范围勾选在阶段 I）。
+dsh-go 手机 App 的原生插件：备份和恢复**会话**、**主机侧设置**和**工作区文件**，全部装进同一个归档
+（工作区导出从 0.1.19 起、恢复从 0.1.20 起；面板里的范围勾选和恢复工作区入口在阶段 I）。
 
 特点：
 
@@ -115,7 +115,44 @@ node bin/dshgo-backup.mjs export --with workspace --workspace /root/workspace,/r
 - **归档里长什么样**：`workspace/w1/…`、`workspace/w2/…`（序号，tar 里没有绝对路径），manifest 里记
   `originalPath`、`title`、文件数/字节数和跳过示例；导出结果的 `workspaces` 字段给出每个工作区的
   跳过计数（`node_modules`、`sensitive`、`too-large` 等）。
-- **恢复**：0.1.20 实现；现在导出的归档已经能被 `verify` 校验，工作区载荷会随归档一起留在共享存储。
+- **恢复**（0.1.20 起）：`restore <归档> --workspace all` 把工作区写回磁盘，规则见下一节
+  「恢复工作区文件」。`--all` 表示工作区 → 会话 → 默认设置一次做完。
+
+## 恢复工作区文件
+
+工作区**不在默认恢复范围里**，要显式指定（和会话一样，恢复是写盘操作）：
+
+```sh
+node bin/dshgo-backup.mjs restore <归档> --workspace all --session none --settings none  # 只恢复工作区
+node bin/dshgo-backup.mjs restore <归档> --all                                          # 工作区 → 会话 → 默认设置
+node bin/dshgo-backup.mjs restore <归档> --workspace w1,w2                              # 只恢复指定工作区（key 或原路径）
+```
+
+目标目录规则（`<path>` 指该工作区在 manifest 里的 `originalPath`）：
+
+| 情况 | 落到哪里 |
+|---|---|
+| `<path>` 不存在 | **直接恢复到 `<path>`**（原路径，不需要 remap，会话天然接得上） |
+| `<path>` 存在但是**空目录** | 默认落到 `<path>-restored-<时间>`；加 `--workspace-in-place` 确认后才原地恢复 |
+| `<path>` 存在且有内容 | 落到同级 `<path>-restored-<时间>`（冲突再追加 `-1`、`-2`），原目录一字不改 |
+| 加 `--workspace-overwrite` | 先把原目录改名为 `<path>.bak-<时间>`，再原地恢复；失败会整体改名还原 |
+| `<path>` 的上级目录不可写 | 退到 `$DSH_HOME/dsh-go-backup/restored/<时间>/<目录名>`，报告里写清楚 |
+
+- **嵌套工作区**：`--workspace all` 会跳过被另一个已选工作区包含的目录（它的文件已经在父工作区里），
+  报告里标「已包含在工作区 w2」；要单独恢复就显式写它的 key（`--workspace w1`），此时会多一份重复内容。
+- **换机路径不同**：`--workspace-map <原路径>=<新路径>[,...]`；新路径父目录不存在会自动创建。
+  单个工作区也可以用 `--workspace-dir <目录>` 指定落点。
+- **原子性与校验**：先在同级隐藏目录 `.dshgo-restore-<任务id>-<key>` 复制，按 manifest 逐文件核对
+  sha256 与大小，再把整目录 `rename()` 到位——校验失败不会留下半成品目录。
+- **权限**：tar 解包用 `--no-same-permissions`，恢复时只按 manifest 的 `x` 标记补 `0700`，其余 `0600`；
+  `setuid`/`setgid` 一律剥离（不会恢复出 setuid 文件）。
+- **回滚**：`rollback <restoreId>` 把恢复出的工作区**改名**成 `<path>.rollback-<时间>`（不删除用户数据）；
+  被覆盖的原目录会从 `.bak-<时间>` 还原回来。
+- **安全边界**：归档不可信，manifest 里的 `originalPath` 以及 `--workspace-map` / `--workspace-dir` 的落点
+  都按导出时的规则拒绝 `/`、`/proc`、`/sys`、`/dev`、`/data`、`/sdcard`、`$DSH_HOME` 及其子目录、共享备份目录；
+  被拒的工作区记为失败，其余照常。
+- **会话 cwd 不改**：落在 `-restored-` 目录时报告会写明「会话仍指向原路径」，需要时用
+  `--workspace-map` 或手动移动目录。
 
 ## 备份在哪
 
@@ -201,7 +238,8 @@ node "/sdcard/Download/DSH-Go/cli/bin/dshgo-backup.mjs" restore <归档名> --se
 - **App 会话列表可能不会立刻刷新**：数据已经写盘，重启引擎一定能看到；
   部分版本重进列表即可。报告里不会假装「已经出现」。
 - 工作区路径不存在的会话会跳过（并写进报告），避免恢复出打不开的会话；
-  换到新机器时，先建好与原机同名的工作区目录，再跑一次恢复。
+  换到新机器时先恢复工作区（`--workspace all` 或 `--all` 会自动先写工作区再写会话），
+  或者手动建好与原机同名的目录再跑一次恢复。
 
 ## 包含 / 不包含
 
@@ -240,7 +278,10 @@ node bin/dshgo-backup.mjs sync
 node bin/dshgo-backup.mjs delete <归档名>
 node bin/dshgo-backup.mjs import <归档> [--force]
 node bin/dshgo-backup.mjs verify <归档>
-node bin/dshgo-backup.mjs restore <归档> [--settings default|none|ui,agents] [--allow-engine] [--force] [--settings-only] [--recover-shared]
+node bin/dshgo-backup.mjs restore <归档> [--session <id,...|all|none>] [--settings default|none|ui,agents]
+      [--workspace all|none|<key|原路径,...>] [--all] [--workspace-map <from>=<to>[,...]]
+      [--workspace-in-place] [--workspace-overwrite] [--workspace-dir <目录>]
+      [--allow-engine] [--force] [--settings-only] [--recover-shared]
 node bin/dshgo-backup.mjs rollback <restoreId>
 node bin/dshgo-backup.mjs status [jobId]
 ```
@@ -250,7 +291,8 @@ node bin/dshgo-backup.mjs status [jobId]
 ## 已知限制
 
 - 附件不备份：恢复后历史图片/文件可能不显示。
-- 工作区只在 CLI 里导出（`--with workspace`），面板范围勾选在阶段 I；**工作区恢复在 0.1.20**。
+- 工作区导出（`--with workspace`）与恢复（`--workspace`）都只在 CLI 里；面板的范围勾选和恢复工作区入口在阶段 I
+  （当前面板的「立即备份」仍只备会话+设置，整包恢复也不会动工作区文件）。
 - 工作区默认排除 `node_modules` 与缓存目录；需要时用 `--include-node-modules` 等参数重新导出。
 - 工作区内容扫描只覆盖 ≤256 KiB 的常见文本文件（最多 2000 个），大文件或二进制里的密钥不会告警。
 - 设置恢复后需要重启引擎（引擎侧）或重启 App（界面）；设置可以单独恢复（面板两行入口或 `--settings-only`）。

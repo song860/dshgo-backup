@@ -1,5 +1,43 @@
 # 变更记录
 
+## 0.1.20 — 2026-12-10
+
+- 新增：`restore --workspace all|none|<key|原路径,...>` 恢复工作区文件。目标目录规则：
+  原路径不存在 → 直接恢复到原路径（会话天然接得上）；存在且为空 → 默认落同级 `-restored-<时间>`，
+  加 `--workspace-in-place` 才原地恢复；存在且有内容 → 同级 `-restored-<时间>`（原目录不动），
+  加 `--workspace-overwrite` 则先把原目录改名为 `.bak-<时间>` 再原地恢复；上级目录不可写则退到
+  `$DSH_HOME/dsh-go-backup/restored/<时间>/<目录名>`。
+- 新增：`restore --all` 按 **工作区 → 会话 → 设置** 顺序恢复（`--workspace` / `--session` / `--settings`
+  显式指定时以显式值为准）；`--workspace-map <from>=<to>[,...]` 支持换机路径映射（父目录自动建），
+  `--workspace-dir <目录>` 指定单个工作区落点。
+- 新增：`--session none` 明确表示「不恢复会话」；`--all` 与 `--settings-only`、`--settings-only` 与
+  `--workspace/--session` 的冲突直接报用法错误。
+- 恢复流程：先在同级隐藏目录 `.dshgo-restore-<任务id>-<key>` 复制，按 manifest 逐文件核对大小与 sha256，
+  再整目录 `rename()` 到位——校验失败不留半成品；`--workspace-overwrite` 的第二次 rename 失败会把原目录
+  改名还原。权限只按 manifest 的 `x` 标记恢复 `0700`/`0600`，`setuid`/`setgid` 一律剥离。
+- 工作区恢复按「每个工作区独立失败」处理：一个失败记入报告，其余照常，任务 `partial`、退出码 0。
+  会话全部不可恢复且本次只要求会话时仍报错（与旧行为一致）；多类恢复（`--all` 或带设置/工作区）
+  则降级为 `partial` 并写警告，不再中止整个恢复。
+- 嵌套工作区：`--workspace all` 跳过被另一个已选工作区包含的目录并在报告里标注「已包含在工作区 wN」；
+  显式点名 key/路径时照常单独恢复（会有重复内容，报告里提示）。
+- 安全：归档**不可信**，恢复目标的 `originalPath` 与 `--workspace-map` / `--workspace-dir` 落点都按导出时的
+  边界校验（拒绝 `/`、`/proc`、`/sys`、`/dev`、`/data`、`/sdcard`、`$DSH_HOME` 及其子目录、共享备份目录），
+  恶意归档不能借工作区恢复写系统目录；被拒的工作区记 `failed`，其余继续。
+- 回滚：覆盖恢复后 `rollback` 会把 `.bak` 还原回原目录；一般恢复则把恢复出的工作区改名为 `<path>.rollback-<时间>`（保留数据，不删除），
+  被 `--workspace-overwrite` 覆盖的原目录从 `.bak-<时间>` 还原；恢复记录（台账）新增 `workspaces`。
+  新增 phase `restore-workspace`。
+- 面板：版本号与阶段文案同步（`restore-workspace` → 「恢复工作区」）；恢复入口与范围勾选仍留到阶段 I。
+- 测试：合成测试 89 → **106 项全过**，`panel-smoke` 通过。新增 17 项：四条目标规则、覆盖原子性、
+  哈希失败不落盘、`+x` 保留且剥离 setuid、`--workspace-map` 建父目录、`--workspace-dir` 指定落点、兜底目录、原路径不是目录、嵌套跳过与显式恢复、
+  `--all` 换机顺序、单类失败不中止、未知 key 拒绝、回滚改名。
+- 真机数据（只读副本，未写 `/sdcard`、未动真实 `DSH_HOME`）：真实仓库副本（189 文件 / 964 KB）导出 0.6 s、
+  恢复 0.97 s，恢复目录与原目录 `diff -r` 一致、执行位零差异；真实 195 会话 + 2 个嵌套工作区
+  （`/root/workspace` 与 `/root/workspace/dshgo-backup`）导出 4.1 s / 62.9 MB，
+  `restore --all --workspace-map /root/workspace=/tmp/…` 6.7 s：195 会话全部写回、w2 落到映射目录
+  （214 文件，含嵌套仓库 189 文件）、w1 按嵌套规则跳过并写明原因；`tmp/` 与目标同级均无残留。
+- 未做：面板仍跑 `runtime/0.1.15`（下次引擎启动才复制 0.1.20）；低磁盘/ENOSPC 分支仍无自动化用例
+  （兜底目录只用注入 `writable` 的纯函数测试覆盖）。
+
 ## 0.1.19 — 2026-12-10
 
 - 新增：`export --with workspace` 备份工作区文件。归档内是 `workspace/w1/…`（tar 里不写绝对路径），

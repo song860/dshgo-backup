@@ -13,6 +13,9 @@
 - **不碰引擎私有接口**：不调用 `sessionPersistence`、`dshGoDeletion` 等内部模块，只按已知磁盘格式读写。
 - **不重启、不杀进程**：备份/恢复都是 CLI 子进程写文件。
 - **恢复是增量的**：一律分配新会话 id，不覆盖、不删除已有会话，也不复用已删除会话的 id（墓碑）。
+- **工作区恢复不覆盖内容目录**：只有原路径**不存在**才直接恢复；已存在且非空时落到同级
+  `-restored-<时间>`，原目录一字不改；`--workspace-overwrite` 是显式选项，会先把原目录改名为
+  `.bak-<时间>` 再写；权限只恢复 manifest 里的执行位（`0700`/`0600`），`setuid`/`setgid` 一律剥离。
 - **不改 profile 登记**：`profiles/*/package.json`、lockfile、`node_modules`、`skills/` 都不由插件修改；装/卸载只走官方 `dsh plugin` 命令。
 - **读 profile 配置但不默认写**：默认导出会读 `profiles/<profile>/cordis.patch.yml`（渠道与预设）；
   只有显式 `--settings profile-patch --allow-engine` 才会写回。
@@ -47,6 +50,9 @@
 | 恢复来源 | `bin/dshgo-backup.mjs` `resolveRestoreArchive` | 只读私有目录；共享存储/下载目录里的归档必须先 `import`（`--recover-shared` 自动导入），共享盘的 sidecar 只作提示、不作可信锚点 |
 | 完整性 | 校验和 | 每个文件逐项比对 sha256；sidecar 存在时还校验整包 sha256（手工删掉 sidecar 会跳过整包校验） |
 | 恢复目标 | `lib/core/paths.mjs` `isInside` | 设置只写 `$DSH_HOME` 内，且拒绝符号链接路径 |
+| 工作区恢复目标 | `lib/core/workspace.mjs` `planWorkspaceTarget` / `placeWorkspace` | 原路径不存在才原地恢复；非空目录默认落同级 `-restored-<时间>`；覆盖需 `--workspace-overwrite`，先改名 `.bak` 再写、失败整体还原；先在同级隐藏目录按 sha256 校验再 `rename()`；只恢复 `x` 标记，剥离 setuid/setgid |
+| 工作区回滚 | `lib/core/workspace.mjs` `rollbackWorkspaces` | 恢复出的目录改名成 `.rollback-<时间>` 而不是删除，不销毁用户数据 |
+| 工作区恢复路径（不可信归档） | `lib/core/workspace.mjs` `restorableWorkspaceTarget` | manifest 的 `originalPath` 与 `--workspace-map` / `--workspace-dir` 落点都按导出边界拒绝系统根、`$DSH_HOME` 子目录与共享备份目录；拒绝后不写盘，其余工作区继续 |
 | 工作区边界 | `lib/core/workspace.mjs` | 拒绝 `/`、`/proc`、`/sys`、`/dev`、`/data`、`/sdcard`、`$DSH_HOME` 与共享备份目录；符号链接不跟随；不越过 `$DSH_HOME`/共享目录（即使工作区把它们包在里面） |
 | 工作区敏感文件 | `lib/core/workspace.mjs` `matchesSensitiveName` | 文件名命中默认排除，`--include-sensitive` 才包含；内容命中只告警 |
 | 导出规模 | `bin/dshgo-backup.mjs` + `lib/core/workspace.mjs` | 单文件 1 GB、整包 20 万文件 / 20 GB，开跑前按整包合计预检；`--allow-oversize` 才放行 |

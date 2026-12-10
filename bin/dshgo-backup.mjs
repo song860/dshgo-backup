@@ -10,7 +10,7 @@ import { MAX_ENTRIES, createArchive, extractArchive, listEntries, readMember, ve
 import { MAX_MANIFEST_BYTES, assertManifest, createManifest, finalizeManifest, sha256File, serializeManifest, summarizeManifest } from '../lib/core/manifest.mjs'
 import { bundleDigest, bundleMetadata, copyPluginBundle, looksLikePlugin } from '../lib/core/plugin.mjs'
 import { SETTINGS, SETTING_BY_KEY, exportSettings, rollbackSettings, restoreSettings, settingsForRestore } from '../lib/core/settings.mjs'
-import { WORKSPACE_MAX_BYTES, WORKSPACE_MAX_FILE_BYTES, WORKSPACE_MAX_FILES, WORKSPACE_SKIP_LIMIT, checkEntryBudget, checkWorkspaceLimits, collectWorkspaceFiles, copyWorkspaceFiles, describeSkipCounts, discoverWorkspaces, isProblemReason, spaceNeeds } from '../lib/core/workspace.mjs'
+import { WORKSPACE_MAX_BYTES, WORKSPACE_MAX_FILE_BYTES, WORKSPACE_MAX_FILES, WORKSPACE_SKIP_LIMIT, checkEntryBudget, checkWorkspaceLimits, collectWorkspaceFiles, copyWorkspaceFiles, describeSkipCounts, discoverWorkspaces, isProblemReason, planWorkspaceTarget, restorableWorkspaceTarget, restoreWorkspaceFiles, rollbackWorkspaces, selectWorkspacesForRestore, spaceNeeds } from '../lib/core/workspace.mjs'
 import { acquireLock, createJob, ensureLayout, latestStatus, readStatus, releaseLock, runningStatus, writeStatus } from '../lib/core/job.mjs'
 import { addIndexEntry, deleteArchive, findRestore, listReports, loadIndex, loadLedger, mergedArchives, pruneStores, rebuildIndex, removeLedgerEntry, sidecarPathFor, upsertLedgerEntry, writeJson, writeReport, readJson } from '../lib/core/report.mjs'
 
@@ -81,10 +81,12 @@ class CliError extends Error {
 const BOOLEAN_OPTIONS = new Set([
   'json', 'force', 'rebuild', 'allow-engine', 'include-no-cwd', 'allow-orphan', 'no-mirror',
   'settings-only', 'recover-shared', 'include-node-modules', 'include-sensitive', 'allow-oversize',
+  'all', 'workspace-in-place', 'workspace-overwrite',
 ])
 const VALUE_OPTIONS = new Set([
   'dsh-home', 'session', 'settings', 'job', 'out', 'archive', 'keep-full', 'keep-session',
   'with', 'workspace', 'workspace-exclude', 'workspace-max-file', 'workspace-max-files', 'workspace-max-bytes',
+  'workspace-map', 'workspace-dir',
 ])
 
 function parseArgs(argv) {
@@ -161,6 +163,26 @@ function parseWorkspaceSelection(value) {
     if (!isAbsolute(path)) throw new CliError(`--workspace 的路径必须写绝对路径：${path}`, 3)
   }
   return { mode: 'paths', paths: paths.map((path) => resolve(path)) }
+}
+
+/**
+ * `--workspace-map from=to[,...]` for a restore onto a machine whose paths
+ * differ. Both sides must be absolute; a duplicate source is a mistake.
+ */
+function parseWorkspaceMap(value) {
+  if (value === undefined) return []
+  const pairs = String(value).split(',').map((item) => item.trim()).filter(Boolean)
+  const out = []
+  for (const pair of pairs) {
+    const at = pair.indexOf('=')
+    if (at <= 0 || at === pair.length - 1) throw new CliError(`--workspace-map 需要 from=to 形式：${pair}`, 3)
+    const from = pair.slice(0, at)
+    const to = pair.slice(at + 1)
+    if (!isAbsolute(from) || !isAbsolute(to)) throw new CliError(`--workspace-map 两端都要写绝对路径：${pair}`, 3)
+    if (out.some((item) => item.from === resolve(from))) throw new CliError(`--workspace-map 的源路径重复：${from}`, 3)
+    out.push({ from: resolve(from), to: resolve(to) })
+  }
+  return out
 }
 
 /** A positive number option; `unit` converts MB/GB flags into bytes. */
@@ -1202,6 +1224,7 @@ function recoveryNote(pluginDir) {
     `  node "${cliPath}" import <归档名>          # 共享盘 → 私有目录，并显示 sha256`,
     `  node "${cliPath}" verify <归档名>`,
     `  node "${cliPath}" restore <归档名> --settings default`,
+    `  node "${cliPath}" restore <归档名> --workspace all --session none --settings none   # 只恢复工作区文件`,
     '',
     '说明：',
     '- 恢复只读私有目录：共享存储里的归档要先 import；面板点恢复会自动导入。',
@@ -1359,20 +1382,152 @@ async function cmdSync({ options }) {
   return { ok: true, result: { mirrored, kept, skipped, pruned, cli, plugin, warnings, dir: persistentArchivesDir() } }
 }
 
+/** Report note: what happened to the directory, and what sessions still expect. */
+function workspaceRestoreNote(plan, originalPath) {
+  switch (plan.action) {
+    case 'sibling':
+      return `${plan.reason}；会话仍指向 ${originalPath}`
+    case 'replace':
+      return `原目录已改名为 ${plan.backupPath}；会话仍指向 ${originalPath}`
+    case 'replace-empty':
+      return '原空目录已在原地恢复'
+    case 'fallback':
+      return `${plan.reason}；已恢复到 ${plan.targetPath}，需要时手动移回 ${originalPath}`
+    case 'new':
+      return plan.mapped ? `按映射恢复到 ${plan.targetPath}；会话仍指向 ${originalPath}` : null
+    default:
+      return null
+  }
+}
+
+/**
+ * Restore the selected workspaces of an already verified archive. Workspaces are
+ * independent: one failure is recorded and the next still runs, because a
+ * restore that stops halfway leaves the user guessing what happened.
+ */
+async function restoreWorkspaceSelection({ dshHome, layout, job, manifest, verified, options, restoreId, stamp, selection, map, warnings }) {
+  const results = []
+  const selected = selection.selected
+  if (options['workspace-dir'] !== undefined && selected.length !== 1) {
+    throw new CliError('--workspace-dir 只能配合一个工作区使用（用 --workspace <key> 指定）', 3)
+  }
+  const explicitDir = options['workspace-dir'] === undefined ? null : resolve(options['workspace-dir'])
+  const inPlace = options['workspace-in-place'] === true
+  const overwrite = options['workspace-overwrite'] === true
+  for (let index = 0; index < selected.length; index++) {
+    const workspace = selected[index]
+    writeStatus(layout, job.id, {
+      phase: 'restore-workspace',
+      progress: 25 + Math.round((index / Math.max(1, selected.length)) * 15),
+      detail: `${workspace.originalPath}（${index + 1}/${selected.length}）`,
+    })
+    try {
+      // the archive is not trusted: its originalPath (and any map target) must
+      // obey the same boundaries an export source does
+      const originCheck = restorableWorkspaceTarget(workspace.originalPath, { dshHome, persistentRoot: persistentRoot() })
+      if (!originCheck.ok) throw new Error(`拒绝恢复到 ${workspace.originalPath}（${originCheck.reason}）`)
+      const mapped = map.find((item) => item.from === resolve(workspace.originalPath))
+      let mapTo = mapped?.to ?? null
+      if (explicitDir !== null) mapTo = explicitDir
+      if (mapTo !== null && resolve(mapTo) === resolve(workspace.originalPath)) mapTo = null
+      if (mapTo !== null) {
+        const targetCheck = restorableWorkspaceTarget(mapTo, { dshHome, persistentRoot: persistentRoot() })
+        if (!targetCheck.ok) throw new Error(`拒绝恢复到 ${mapTo}（${targetCheck.reason}）`)
+      }
+      const plan = planWorkspaceTarget({
+        originalPath: workspace.originalPath,
+        mapTo,
+        inPlace,
+        overwrite,
+        stamp,
+        fallbackRoot: layout.restored,
+      })
+      const sourceDir = join(verified.extractionDir, 'workspace', workspace.key)
+      if (!existsSync(sourceDir)) throw new Error(`归档缺少工作区目录：workspace/${workspace.key}`)
+      const free = freeBytes(dirname(plan.targetPath))
+      const need = workspace.bytes * 1.2
+      if (free !== null && need > 0 && free < need) {
+        throw new Error(`空间不足：${dirname(plan.targetPath)} 需要约 ${human(Math.round(need))}，可用 ${human(free)}`)
+      }
+      const placed = await restoreWorkspaceFiles({
+        sourceDir,
+        key: workspace.key,
+        entries: manifest.files,
+        targetPath: plan.targetPath,
+        action: plan.action,
+        backupPath: plan.backupPath,
+        stagingTag: restoreId,
+      })
+      results.push({
+        key: workspace.key,
+        title: workspace.title ?? null,
+        originalPath: workspace.originalPath,
+        targetPath: plan.targetPath,
+        placement: plan.action,
+        backupPath: plan.action === 'replace' ? plan.backupPath : null,
+        mappedFrom: plan.mapped ? workspace.originalPath : null,
+        files: placed.files,
+        bytes: placed.bytes,
+        action: 'restored',
+        note: workspaceRestoreNote(plan, workspace.originalPath),
+      })
+    } catch (error) {
+      results.push({ key: workspace.key, originalPath: workspace.originalPath, action: 'failed', reason: error.message })
+      warnings.push(`工作区恢复失败：${workspace.originalPath}（${error.message}）`)
+    }
+  }
+  for (const item of selection.skipped) warnings.push(`工作区未单独恢复：${item.originalPath}（${item.reason}）`)
+  for (const note of selection.notes) warnings.push(note)
+  return results
+}
+
 async function cmdRestore({ options, positional }) {
   const target = positional[0]
-  if (!target) throw new CliError('用法：restore <归档> [--session <id,...|all>] [--settings ui,agents] [--allow-engine] [--force] [--settings-only] [--recover-shared]')
+  if (!target) {
+    throw new CliError('用法：restore <归档> [--session <id,...|all|none>] [--settings default|none|ui,agents] '
+      + '[--workspace all|none|<key|原路径,...>] [--all] [--allow-engine] [--force] [--settings-only] [--recover-shared]')
+  }
   if (!supported()) throw new CliError('当前 Node 不支持 zstd，无法读写会话', 3)
   const dshHome = resolveDshHome(options['dsh-home'])
   const layout = backupLayout(dshHome)
   ensureLayout(layout)
   requireNoRunningJob(layout)
 
+  // --all is the shorthand for "workspaces, sessions and the default settings, in
+  // that order". An explicit flag always wins over it.
+  const settingsOnly = options['settings-only'] === true
+  if (options.all === true) {
+    if (settingsOnly) throw new CliError('--all 和 --settings-only 不能一起用', 3)
+    if (options.workspace === undefined) options.workspace = 'all'
+    if (options.session === undefined) options.session = 'all'
+    if (options.settings === undefined) options.settings = 'default'
+  }
+  if (settingsOnly && options.workspace !== undefined && String(options.workspace) !== 'none') {
+    throw new CliError('--settings-only 不能和 --workspace 一起用', 3)
+  }
+  if (settingsOnly && options.session !== undefined && String(options.session) !== 'none') {
+    throw new CliError('--settings-only 不能和 --session 一起用', 3)
+  }
+  const withSessions = !settingsOnly && String(options.session ?? 'all') !== 'none'
+  const withSettings = settingsOnly || (options.settings !== undefined && String(options.settings) !== 'none')
+  const withWorkspace = options.workspace !== undefined && String(options.workspace) !== 'none'
+  if (!withSessions && !withSettings && !withWorkspace) {
+    throw new CliError('没有选择任何要恢复的内容（--session / --settings / --workspace 至少选一项）', 3)
+  }
+  if (options['workspace-map'] !== undefined && !withWorkspace) {
+    throw new CliError('--workspace-map 需要同时用 --workspace 指定工作区', 3)
+  }
+  if (options['workspace-dir'] !== undefined && !withWorkspace) {
+    throw new CliError('--workspace-dir 需要同时用 --workspace 指定工作区', 3)
+  }
+  const workspaceMap = parseWorkspaceMap(options['workspace-map'])
+
   const source = await resolveRestoreArchive(layout, target, { recoverShared: options['recover-shared'] === true })
   const archivePath = source.path
   const work = join(layout.tmp, `restore-${Date.now().toString(36)}`)
   const job = createJob(layout, { kind: 'restore', label: '恢复备份', id: options.job })
   const restoreId = job.id
+  const stamp = timestamp()
   const rollbackDir = join(layout.rollback, restoreId)
   try {
     acquireLock(layout, job.id)
@@ -1380,29 +1535,27 @@ async function cmdRestore({ options, positional }) {
     const verified = await verifyArchive(archivePath, work)
     const manifest = verified.manifest
 
-    writeStatus(layout, job.id, { phase: 'plan', progress: 20 })
+    writeStatus(layout, job.id, { phase: 'plan', progress: 18 })
     // --settings-only: restore settings and never touch sessions, so the panel can
     // offer "恢复设置" without writing a second copy of every conversation
-    const settingsOnly = options['settings-only'] === true
-    if (settingsOnly && options.session !== undefined) {
-      throw new CliError('--settings-only 不能和 --session 一起用', 3)
+    const targetCompression = withSessions ? detectRootCompression(dshHome) : null
+    if (withSessions && targetCompression === null) {
+      throw new CliError('目标会话目录同时存在 zstd 与 none 两种文件，配置异常，已拒绝恢复', 3)
     }
-    const targetCompression = detectRootCompression(dshHome)
-    if (targetCompression === null) throw new CliError('目标会话目录同时存在 zstd 与 none 两种文件，配置异常，已拒绝恢复', 3)
     const sourceCompression = manifest.sessions.find((entry) => entry.file.endsWith('.zstd')) ? 'zstd' : 'none'
     const compression = targetCompression
-    if (!settingsOnly) {
+    if (withSessions) {
       const free = freeBytes(dshHome)
       if (free !== null && free < manifest.totals.bytes * 2.2) throw new CliError('剩余空间不足（恢复需要约两倍归档大小）', 5)
     }
 
     // --session picks a subset of the archive: restore stays additive, so this is
     // only about not writing sessions the user does not want right now.
-    const sessionFilter = options.session === undefined || options.session === 'all'
-      ? null
-      : new Set(String(options.session).split(',').map((id) => id.trim()).filter(Boolean))
-    if (sessionFilter !== null) {
-      if (sessionFilter.size === 0) throw new CliError('--session 需要会话 id，或 all', 3)
+    const sessionSelection = options.session === undefined || options.session === 'all' ? null : String(options.session)
+    let sessionFilter = null
+    if (withSessions && sessionSelection !== null) {
+      sessionFilter = new Set(sessionSelection.split(',').map((id) => id.trim()).filter(Boolean))
+      if (sessionFilter.size === 0) throw new CliError('--session 需要会话 id、all 或 none', 3)
       const known = new Set(manifest.sessions.map((entry) => entry.originalId))
       const unknown = [...sessionFilter].filter((id) => !known.has(id))
       if (unknown.length > 0) {
@@ -1410,96 +1563,143 @@ async function cmdRestore({ options, positional }) {
       }
     }
 
+    const warnings = []
+    let workspaceResults = []
+    let workspaceSkipped = []
+    if (withWorkspace) {
+      let selection
+      try {
+        selection = selectWorkspacesForRestore({ workspaces: manifest.workspaces ?? [], value: options.workspace })
+      } catch (error) {
+        // a key or path the archive does not know is a usage error: nothing has
+        // been written at this point
+        throw new CliError(error.message, 3)
+      }
+      workspaceSkipped = selection.skipped
+      // workspaces go first: a session restore refuses a cwd that does not exist
+      // yet, and on a new machine the workspace is what creates it
+      workspaceResults = await restoreWorkspaceSelection({
+        dshHome, layout, job, manifest, verified, options, restoreId, stamp, selection, map: workspaceMap, warnings,
+      })
+    } else if ((manifest.workspaces ?? []).length > 0) {
+      warnings.push(`归档包含 ${manifest.workspaces.length} 个工作区，本次未恢复（加 --workspace all 或 --all）`)
+    }
+    const ledgerWorkspaces = workspaceResults
+      .filter((entry) => entry.action === 'restored')
+      .map((entry) => ({
+        key: entry.key,
+        originalPath: entry.originalPath,
+        targetPath: entry.targetPath,
+        placement: entry.placement,
+        backupPath: entry.backupPath,
+      }))
+
     let written = []
     const skipped = []
     const unselected = []
-    if (!settingsOnly) {
-    const ledger = loadLedger(layout)
-    const already = new Set(ledger.entries
-      .filter((entry) => entry.archiveSha256 === verified.sha256)
-      .flatMap((entry) => entry.sessions.map((item) => item.originalId)))
-    const sessionPlan = []
-    const idMap = new Map()
-    for (const entry of manifest.sessions) {
-      if (sessionFilter !== null && !sessionFilter.has(entry.originalId)) {
-        // a deliberate subset is not a failure: keep it out of `skipped` so the
-        // job can still finish as "done" instead of "partial"
-        unselected.push(entry.originalId)
-        continue
-      }
-      if (already.has(entry.originalId) && !options.force) {
-        skipped.push({ id: entry.originalId, reason: '此前已恢复过（可加 --force 再恢复一份）' })
-        continue
-      }
-      sessionPlan.push(entry)
-      idMap.set(entry.originalId, newSessionId())
-    }
-    const missingPresets = new Set()
-    const ready = []
-    for (const entry of sessionPlan) {
-      const file = join(verified.extractionDir, entry.file)
-      let log
-      try {
-        log = decodeLog(readStable(file), entry.file.endsWith('.zstd') ? 'zstd' : 'none')
-      } catch (error) {
-        skipped.push({ id: entry.originalId, reason: `无法解码：${error.message}` })
-        continue
-      }
-      const cwd = log.header.cwd
-      if (cwd !== undefined && !existsSync(cwd)) {
-        skipped.push({ id: entry.originalId, reason: `工作区不存在：${cwd}` })
-        continue
-      }
-      if (log.header.parentSession !== undefined) {
-        if (idMap.has(log.header.parentSession)) {
-          log.header.parentSession = idMap.get(log.header.parentSession)
-        } else if (!options['allow-orphan']) {
-          skipped.push({ id: entry.originalId, reason: '父会话不在本次恢复范围内' })
+    let sessionWarning = null
+    if (withSessions) {
+      const ledger = loadLedger(layout)
+      const already = new Set(ledger.entries
+        .filter((entry) => entry.archiveSha256 === verified.sha256)
+        .flatMap((entry) => entry.sessions.map((item) => item.originalId)))
+      const sessionPlan = []
+      const idMap = new Map()
+      for (const entry of manifest.sessions) {
+        if (sessionFilter !== null && !sessionFilter.has(entry.originalId)) {
+          // a deliberate subset is not a failure: keep it out of `skipped` so the
+          // job can still finish as "done" instead of "partial"
+          unselected.push(entry.originalId)
           continue
         }
+        if (already.has(entry.originalId) && !options.force) {
+          skipped.push({ id: entry.originalId, reason: '此前已恢复过（可加 --force 再恢复一份）' })
+          continue
+        }
+        sessionPlan.push(entry)
+        idMap.set(entry.originalId, newSessionId())
       }
-      const newId = idMap.get(entry.originalId)
-      log.header.id = newId
-      if (log.tornTail) log.tornTail = true
-      ready.push({ entry, log, newId, cwd, compression, parentMapped: log.header.parentSession })
-    }
-    if (ready.length === 0) throw new CliError('没有可恢复的会话（工作区缺失或已恢复过）', 3)
+      const missingPresets = new Set()
+      const ready = []
+      for (const entry of sessionPlan) {
+        const file = join(verified.extractionDir, entry.file)
+        let log
+        try {
+          log = decodeLog(readStable(file), entry.file.endsWith('.zstd') ? 'zstd' : 'none')
+        } catch (error) {
+          skipped.push({ id: entry.originalId, reason: `无法解码：${error.message}` })
+          continue
+        }
+        const cwd = log.header.cwd
+        if (cwd !== undefined && !existsSync(cwd)) {
+          skipped.push({ id: entry.originalId, reason: `工作区不存在：${cwd}` })
+          continue
+        }
+        if (log.header.parentSession !== undefined) {
+          if (idMap.has(log.header.parentSession)) {
+            log.header.parentSession = idMap.get(log.header.parentSession)
+          } else if (!options['allow-orphan']) {
+            skipped.push({ id: entry.originalId, reason: '父会话不在本次恢复范围内' })
+            continue
+          }
+        }
+        const newId = idMap.get(entry.originalId)
+        log.header.id = newId
+        if (log.tornTail) log.tornTail = true
+        ready.push({ entry, log, newId, cwd, compression, parentMapped: log.header.parentSession })
+      }
+      if (ready.length === 0) {
+        if (sessionFilter !== null) {
+          // an explicit pick that cannot be restored is a usage error, not a
+          // silent partial success
+          throw new CliError('没有可恢复的会话（工作区缺失或已恢复过）', 3)
+        }
+        if (!withWorkspace && !withSettings) {
+          // sessions were the only thing asked for, so nothing would happen:
+          // fail loudly instead of reporting an empty "done"
+          throw new CliError('没有可恢复的会话（工作区缺失或已恢复过）', 3)
+        }
+        // a multi-class restore keeps going: settings and workspaces still land,
+        // the job is marked partial and the reason is in the report
+        sessionWarning = '没有可恢复的会话（工作区缺失、父会话不在范围内或此前已恢复过）'
+      }
 
-    writeStatus(layout, job.id, { phase: 'apply', progress: 45 })
-    for (const item of ready) {
-      const dir = sessionDir(join(dshHome, 'sessions'), item.cwd === undefined ? undefined : item.cwd, item.newId)
-      mkdirSync(dir, { recursive: true, mode: 0o700 })
-      const sameEncoding = item.compression === item.log.compression
-      const buffer = encodeLog({
-        header: item.log.header,
-        events: item.log.events,
-        eventFrames: sameEncoding && item.compression === 'zstd' ? item.log.frames : undefined,
-        compression: item.compression,
-      })
-      const file = join(dir, logName(item.compression))
-      const tmp = `${file}.tmp`
-      writeFileSync(tmp, buffer, { mode: 0o600 })
-      renameSync(tmp, file)
-      written.push({
-        originalId: item.entry.originalId,
-        newId: item.newId,
-        projectKey: item.cwd === undefined ? '_no-cwd' : projectKey(item.cwd),
-        file: relative(dshHome, file),
-        events: item.log.events.length,
-        bytes: buffer.length,
-      })
-      // persist as we go: if the process dies here, rollback still knows these ids
-      upsertLedgerEntry(layout, {
-        restoreId,
-        archiveName: manifest.sessions.length > 0 ? (manifest.createdAt ?? '') : '',
-        archiveSha256: verified.sha256,
-        at: new Date().toISOString(),
-        sessions: written,
-        settings: [],
-        rollbackDir,
-      })
-      if (item.log.header.agentPreset !== undefined) missingPresets.add(item.log.header.agentPreset)
-    }
+      writeStatus(layout, job.id, { phase: 'apply', progress: 45 })
+      for (const item of ready) {
+        const dir = sessionDir(join(dshHome, 'sessions'), item.cwd === undefined ? undefined : item.cwd, item.newId)
+        mkdirSync(dir, { recursive: true, mode: 0o700 })
+        const sameEncoding = item.compression === item.log.compression
+        const buffer = encodeLog({
+          header: item.log.header,
+          events: item.log.events,
+          eventFrames: sameEncoding && item.compression === 'zstd' ? item.log.frames : undefined,
+          compression: item.compression,
+        })
+        const file = join(dir, logName(item.compression))
+        const tmp = `${file}.tmp`
+        writeFileSync(tmp, buffer, { mode: 0o600 })
+        renameSync(tmp, file)
+        written.push({
+          originalId: item.entry.originalId,
+          newId: item.newId,
+          projectKey: item.cwd === undefined ? '_no-cwd' : projectKey(item.cwd),
+          file: relative(dshHome, file),
+          events: item.log.events.length,
+          bytes: buffer.length,
+        })
+        // persist as we go: if the process dies here, rollback still knows these ids
+        upsertLedgerEntry(layout, {
+          restoreId,
+          archiveName: manifest.sessions.length > 0 ? (manifest.createdAt ?? '') : '',
+          archiveSha256: verified.sha256,
+          at: new Date().toISOString(),
+          sessions: written,
+          settings: [],
+          workspaces: ledgerWorkspaces,
+          rollbackDir,
+        })
+        if (item.log.header.agentPreset !== undefined) missingPresets.add(item.log.header.agentPreset)
+      }
     }
 
     let settingResults = []
@@ -1537,12 +1737,15 @@ async function cmdRestore({ options, positional }) {
       sessions: written,
       skipped,
       unselected,
+      workspaces: workspaceResults,
+      workspaceSkipped,
       settings: settingResults,
-      compression: { source: sourceCompression, target: compression, remapped: sourceCompression !== compression },
+      compression: { source: sourceCompression, target: compression, remapped: withSessions && sourceCompression !== compression },
       rollbackDir,
       warnings: [
         ...(source.imported ? [`已从共享存储导入私有目录（sha256 ${String(source.sha256).slice(0, 12)}）`] : []),
-        ...((manifest.workspaces ?? []).length > 0 ? [`归档包含 ${(manifest.workspaces ?? []).length} 个工作区，本版本还不能恢复工作区文件（0.1.20）`] : []),
+        ...warnings,
+        ...(sessionWarning !== null ? [sessionWarning] : []),
         ...(written.length > 0 ? ['会话已写入磁盘；App 列表可能需要重新进入或重启引擎才会出现'] : []),
         ...(settingResults.some((entry) => entry.action === 'failed') ? ['部分设置未能恢复，见设置明细'] : []),
         ...(settingResults.some((entry) => entry.action === 'restored' && entry.reload === 'engine') ? ['引擎设置需重启引擎生效'] : []),
@@ -1557,14 +1760,19 @@ async function cmdRestore({ options, positional }) {
       at: report.createdAt,
       sessions: written,
       settings: settingResults.filter((entry) => entry.action === 'restored'),
+      workspaces: ledgerWorkspaces,
       rollbackDir,
     })
     writeReport(layout, `restore-${restoreId}.json`, report)
     pruneRollback(layout, 3)
 
     const summary = summarizeRestore(settingResults)
+    const workspaceFailed = workspaceResults.filter((entry) => entry.action === 'failed').length
     writeStatus(layout, job.id, {
-      state: skipped.length > 0 || settingResults.some((entry) => entry.action === 'failed') ? 'partial' : 'done',
+      state: skipped.length > 0 || workspaceFailed > 0 || sessionWarning !== null
+        || settingResults.some((entry) => entry.action === 'failed')
+        ? 'partial'
+        : 'done',
       phase: 'done',
       progress: 100,
       result: {
@@ -1574,6 +1782,14 @@ async function cmdRestore({ options, positional }) {
         skipped: skipped.length,
         unselected: unselected.length,
         settings: summary,
+        workspaces: {
+          restored: workspaceResults.filter((entry) => entry.action === 'restored').length,
+          failed: workspaceFailed,
+          skipped: workspaceSkipped.length,
+        },
+        workspacePaths: workspaceResults
+          .filter((entry) => entry.action === 'restored')
+          .map((entry) => entry.targetPath),
         needRestart: report.warnings,
         sessions: written.map((item) => ({ newId: item.newId, originalId: item.originalId, events: item.events })),
       },
@@ -1606,6 +1822,9 @@ async function cmdRollback({ options, positional }) {
   const entry = findRestore(layout, restoreId)
   if (!entry) throw new CliError(`找不到恢复记录：${restoreId}`)
   const settingsResult = rollbackSettings(dshHome, entry.rollbackDir)
+  // a restored workspace is renamed aside, never deleted: the user may have been
+  // working in it since, and rollback is not a "delete my files" button
+  const workspaceResults = rollbackWorkspaces({ workspaces: entry.workspaces ?? [], stamp: timestamp() })
   const removed = []
   for (const session of entry.sessions) {
     const dir = join(dshHome, 'sessions', session.projectKey, encodeIdSafe(session.newId))
@@ -1624,8 +1843,8 @@ async function cmdRollback({ options, positional }) {
     removed.push(session.newId)
   }
   const forgotten = removeLedgerEntry(layout, restoreId)
-  writeReport(layout, `rollback-${restoreId}.json`, { restoreId, at: isoNow(), settings: settingsResult, removedSessions: removed })
-  return { ok: true, result: { settings: settingsResult, removedSessions: removed, forgotten } }
+  writeReport(layout, `rollback-${restoreId}.json`, { restoreId, at: isoNow(), settings: settingsResult, removedSessions: removed, workspaces: workspaceResults })
+  return { ok: true, result: { settings: settingsResult, removedSessions: removed, workspaces: workspaceResults, forgotten } }
 }
 
 async function cmdStatus({ options, positional }) {
@@ -1717,6 +1936,16 @@ function printHuman(command, result) {
     for (const item of value.report.sessions) console.log(`  ${item.originalId} → ${item.newId}`)
     if (value.unselected?.length) console.log(`  未选中 ${value.unselected.length} 个会话（未写入）`)
     if (value.skipped.length) console.log(`  跳过 ${value.skipped.length} 个会话`)
+    for (const item of value.report.workspaces ?? []) {
+      if (item.action === 'restored') {
+        console.log(`  工作区 ${item.key} → ${item.targetPath}（${item.files} 文件，${human(item.bytes)}）`)
+      } else {
+        console.log(`  工作区 ${item.key} 失败：${item.reason ?? '未知原因'}`)
+      }
+    }
+    for (const item of value.report.workspaceSkipped ?? []) {
+      console.log(`  工作区 ${item.key} 未单独恢复：${item.reason}`)
+    }
     if (value.summary?.restored) console.log(`  设置已恢复 ${value.summary.restored} 项`)
     if (value.summary?.failed) console.log(`  设置失败 ${value.summary.failed} 项`)
     if (value.report.settings?.length) {
@@ -1729,6 +1958,11 @@ function printHuman(command, result) {
   }
   if (command === 'rollback') {
     console.log(`回滚完成：删除 ${value.removedSessions.length} 个恢复出的会话，还原设置 ${value.settings.length} 项`)
+    for (const item of value.workspaces ?? []) {
+      if (item.action === 'moved-aside') console.log(`  工作区 ${item.key} 已移到 ${item.aside}`)
+      else if (item.action === 'restored-backup') console.log(`  工作区 ${item.key} 已从备份还原：${item.targetPath}`)
+      else if (item.action === 'failed') console.log(`  工作区 ${item.key} 回滚失败：${item.reason}`)
+    }
     return
   }
   if (command === 'delete') {
@@ -1779,7 +2013,10 @@ async function main() {
   list [--rebuild] [--json]
   sync [--json]
   delete <归档名> [--json]
-  restore <归档> [--session <id,...|all>] [--settings default|none|ui,agents] [--allow-engine] [--force] [--settings-only] [--recover-shared] [--json]
+  restore <归档> [--session <id,...|all|none>] [--settings default|none|ui,agents]
+          [--workspace all|none|<key|原路径,...>] [--all] [--workspace-map <from>=<to>[,...]]
+          [--workspace-in-place] [--workspace-overwrite] [--workspace-dir <目录>]
+          [--allow-engine] [--force] [--settings-only] [--recover-shared] [--json]
   rollback <restoreId> [--json]
   status [jobId] [--json]
   info [--json]`)

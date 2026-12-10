@@ -3,8 +3,8 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { encodeLog, decodeLog } from '../lib/core/session.mjs'
@@ -13,7 +13,7 @@ import { FORMAT_VERSION, backupLayout, projectKey, encodeSegment, defaultPersist
 import { MAX_BUFFER, MAX_ENTRIES, archiveRootsFor, verifyArchiveShape } from '../lib/core/archive.mjs'
 import { ALLOWED_PREFIXES, ARCHIVE_ROOTS, MAX_MANIFEST_BYTES, assertManifest, createManifest, finalizeManifest, isAllowedPath, prefixesForVersion, rootsForVersion, serializeManifest } from '../lib/core/manifest.mjs'
 import { rebuildIndex, scanArchiveDir, sidecarSummary } from '../lib/core/report.mjs'
-import { WORKSPACE_MAX_BYTES, WORKSPACE_MAX_FILES, checkEntryBudget, checkWorkspaceLimits, collectWorkspaceFiles, discoverWorkspaces, matchesSensitiveName, spaceNeeds } from '../lib/core/workspace.mjs'
+import { WORKSPACE_MAX_BYTES, WORKSPACE_MAX_FILES, checkEntryBudget, checkWorkspaceLimits, collectWorkspaceFiles, discoverWorkspaces, matchesSensitiveName, placeWorkspace, planWorkspaceTarget, restorableWorkspaceTarget, restoreWorkspaceFiles, selectWorkspacesForRestore, spaceNeeds } from '../lib/core/workspace.mjs'
 
 const CLI = new URL('../bin/dshgo-backup.mjs', import.meta.url).pathname
 const SOURCE_PLUGIN = fileURLToPath(new URL('..', import.meta.url))
@@ -1617,14 +1617,15 @@ test('a malformed numeric limit is a usage error', () => {
   assert.match(res.error, /正数/)
 })
 
-test('restore says the workspace payload is not restored yet', () => {
+test('a restore without --workspace leaves the workspace payload alone', () => {
   const dir = makeWorkspace('ws-restore-warn')
   const home = workspaceHome('ws-restore-warn-home', [dir])
   const exp = cli(['export', '--with', 'sessions,settings,workspace', '--settings', 'none', '--no-mirror'], home)
   const res = cli(['restore', exp.result.name], home)
   assert.equal(res.ok, true)
+  assert.deepEqual(res.result.report.workspaces, [])
   assert.ok(
-    res.result.report.warnings.some((warning) => warning.includes('工作区') && warning.includes('不能恢复')),
+    res.result.report.warnings.some((warning) => warning.includes('工作区') && warning.includes('本次未恢复')),
     'a restore that drops the workspace must say so',
   )
 })
@@ -1655,6 +1656,339 @@ test('an empty workspace still gets a manifest entry and verifies', () => {
   const members = tarMembers(res.result.archive)
   assert.ok(members.includes('workspace/w1/only-empty-dir'), 'empty directories survive')
   assert.equal(cli(['verify', res.result.name], home).ok, true)
+})
+
+// --- phase E: workspace restore ---
+
+/** Every regular file and directory under a root, for an exact comparison. */
+function treeOf(root) {
+  const out = new Map()
+  const walk = (rel) => {
+    const dir = rel === '' ? root : join(root, rel)
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const childRel = rel === '' ? entry.name : `${rel}/${entry.name}`
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        out.set(`${childRel}/`, null)
+        walk(childRel)
+        continue
+      }
+      out.set(childRel, readFileSync(full))
+    }
+  }
+  walk('')
+  return out
+}
+
+const sha = (buffer) => createHash('sha256').update(buffer).digest('hex')
+
+function restoreWorkspaceOnly(home, name, extra = []) {
+  return cli(['restore', name, '--session', 'none', '--workspace', 'all', '--settings', 'none', ...extra], home)
+}
+
+/** Sibling entries the restore created next to a workspace path. */
+function siblingNames(dir) {
+  return readdirSync(dirname(dir)).filter((entry) => entry.startsWith(`${basename(dir)}.`))
+}
+
+test('a workspace whose original path is gone is restored in place', () => {
+  const dir = makeWorkspace('ws-restore-missing')
+  const home = workspaceHome('ws-restore-missing-home', [dir])
+  const exp = cli(['export', '--with', 'workspace', '--settings', 'none', '--no-mirror'], home)
+  rmSync(dir, { recursive: true, force: true })
+  const res = restoreWorkspaceOnly(home, exp.result.name)
+  assert.equal(res.ok, true)
+  const row = res.result.report.workspaces[0]
+  assert.equal(row.action, 'restored')
+  assert.equal(row.placement, 'new', 'a missing path is not an overwrite, so it comes back in place')
+  assert.equal(row.targetPath, dir)
+  const tree = treeOf(dir)
+  assert.equal(tree.get('src/index.js').toString(), 'export const answer = 42\n')
+  assert.equal(tree.get('.git/HEAD').toString(), 'ref: refs/heads/main\n')
+  assert.equal(tree.has('empty-dir/'), true, 'empty directories survive')
+  assert.equal(tree.has('-dash name.txt'), true, 'leading dash and space survive')
+  assert.equal(tree.has('.env'), false, 'sensitive files stay out')
+  assert.equal(tree.has('app.log'), false, 'logs stay out')
+  assert.equal(tree.has('node_modules/dep/index.js'), false, 'node_modules stays out')
+  assert.equal(tree.has('passwd-link'), false, 'symlinks are never recreated')
+  // the exec bit is re-applied from the manifest; everything else is private
+  assert.equal(statSync(join(dir, 'bin', 'run.sh')).mode & 0o7777, 0o700)
+  assert.equal(statSync(join(dir, 'src', 'index.js')).mode & 0o7777, 0o600)
+  assert.deepEqual(readdirSync(join(home, 'dsh-go-backup', 'tmp')), [], 'no staging left behind')
+})
+
+test('an existing workspace is restored beside it, never into it', () => {
+  const dir = makeWorkspace('ws-restore-present')
+  const home = workspaceHome('ws-restore-present-home', [dir])
+  const exp = cli(['export', '--with', 'workspace', '--settings', 'none', '--no-mirror'], home)
+  const marker = join(dir, 'local-only.txt')
+  writeFileSync(marker, 'still mine\n')
+  // remove an archived file: if the restore touched the original it would come back
+  rmSync(join(dir, 'src', 'index.js'))
+  const res = restoreWorkspaceOnly(home, exp.result.name)
+  const row = res.result.report.workspaces[0]
+  assert.equal(row.placement, 'sibling')
+  assert.match(row.targetPath, /-restored-\d{8}-\d{6}$/)
+  assert.ok(row.note.includes('会话仍指向'), 'the report says sessions still point at the original')
+  assert.equal(readFileSync(marker, 'utf8'), 'still mine\n', 'the original directory is untouched')
+  assert.equal(existsSync(join(dir, 'src', 'index.js')), false, 'nothing was written into the original')
+  assert.equal(readFileSync(join(row.targetPath, 'src', 'index.js'), 'utf8'), 'export const answer = 42\n')
+  // a second restore must not collide with the first sibling (a different
+  // second gets no suffix, two in the same second get -1, -2…)
+  const again = restoreWorkspaceOnly(home, exp.result.name)
+  const second = again.result.report.workspaces[0].targetPath
+  assert.match(second, /-restored-\d{8}-\d{6}(-\d+)?$/)
+  assert.notEqual(second, row.targetPath)
+  assert.equal(existsSync(second), true)
+})
+
+test('an empty original directory is reused only with --workspace-in-place', () => {
+  const dir = makeWorkspace('ws-restore-empty')
+  const home = workspaceHome('ws-restore-empty-home', [dir])
+  const exp = cli(['export', '--with', 'workspace', '--settings', 'none', '--no-mirror'], home)
+  rmSync(dir, { recursive: true, force: true })
+  mkdirSync(dir)
+  const first = restoreWorkspaceOnly(home, exp.result.name).result.report.workspaces[0]
+  assert.equal(first.placement, 'sibling')
+  assert.ok(first.note.includes('--workspace-in-place'), 'the report names the flag that would reuse it')
+  assert.deepEqual(readdirSync(dir), [], 'the empty directory is left empty')
+  const second = restoreWorkspaceOnly(home, exp.result.name, ['--workspace-in-place']).result.report.workspaces[0]
+  assert.equal(second.placement, 'replace-empty')
+  assert.equal(second.targetPath, dir)
+  assert.ok(existsSync(join(dir, 'src', 'index.js')))
+  assert.deepEqual(siblingNames(dir).filter((name) => name.includes('.bak-')), [], 'an empty placeholder leaves no backup')
+})
+
+test('a path that is not a directory is never replaced', () => {
+  const dir = makeWorkspace('ws-not-dir')
+  const home = workspaceHome('ws-not-dir-home', [dir])
+  const exp = cli(['export', '--with', 'workspace', '--settings', 'none', '--no-mirror'], home)
+  rmSync(dir, { recursive: true, force: true })
+  writeFileSync(dir, 'i am a file\n')
+  const row = restoreWorkspaceOnly(home, exp.result.name).result.report.workspaces[0]
+  assert.equal(row.placement, 'sibling')
+  assert.match(row.note, /原路径不是目录/)
+  assert.equal(readFileSync(dir, 'utf8'), 'i am a file\n', 'the file is untouched')
+  assert.ok(existsSync(join(row.targetPath, 'src', 'index.js')))
+})
+
+test('--workspace-overwrite keeps the old directory as a .bak and restores in place', () => {
+  const dir = makeWorkspace('ws-restore-over')
+  const home = workspaceHome('ws-restore-over-home', [dir])
+  const exp = cli(['export', '--with', 'workspace', '--settings', 'none', '--no-mirror'], home)
+  writeFileSync(join(dir, 'local-only.txt'), 'old\n')
+  const res = restoreWorkspaceOnly(home, exp.result.name, ['--workspace-overwrite'])
+  const row = res.result.report.workspaces[0]
+  assert.equal(row.placement, 'replace')
+  assert.equal(row.targetPath, dir)
+  assert.match(row.backupPath, /\.bak-\d{8}-\d{6}$/)
+  assert.equal(existsSync(join(dir, 'local-only.txt')), false, 'the original content moved aside')
+  assert.equal(readFileSync(join(row.backupPath, 'local-only.txt'), 'utf8'), 'old\n', 'the old directory is kept')
+  assert.ok(existsSync(join(dir, 'src', 'index.js')))
+  // rollback puts the .bak back and keeps the restored tree under a rollback name
+  const rb = cli(['rollback', res.result.report.restoreId], home)
+  assert.equal(rb.ok, true)
+  assert.equal(rb.result.workspaces[0].action, 'restored-backup')
+  assert.equal(readFileSync(join(dir, 'local-only.txt'), 'utf8'), 'old\n', 'the original directory is back')
+  assert.equal(existsSync(join(rb.result.workspaces[0].aside, 'local-only.txt')), false, 'the restored tree moved aside')
+  assert.ok(existsSync(join(rb.result.workspaces[0].aside, 'src', 'index.js')))
+})
+
+test('a failed rename puts the original directory back', () => {
+  const target = makeWorkspace('ws-replace-atomic')
+  writeFileSync(join(target, 'local-only.txt'), 'keep me\n')
+  const missingStage = join(ROOT, 'ws-stage-that-does-not-exist')
+  assert.throws(
+    () => placeWorkspace({ stage: missingStage, targetPath: target, placement: 'replace', backupPath: `${target}.bak-20261210-000000` }),
+    /ENOENT|no such file/i,
+  )
+  assert.equal(readFileSync(join(target, 'local-only.txt'), 'utf8'), 'keep me\n', 'the original is back in place')
+  assert.equal(existsSync(`${target}.bak-20261210-000000`), false, 'the backup was moved back, not left behind')
+})
+
+await testAsync('a workspace file that fails its hash is never placed', async () => {
+  const source = join(ROOT, 'ws-hash-source')
+  rmSync(source, { recursive: true, force: true })
+  mkdirSync(source, { recursive: true })
+  writeFileSync(join(source, 'a.txt'), 'tampered\n')
+  const entries = [{ path: 'workspace/w1/a.txt', bytes: 9, sha256: sha(Buffer.from('original\n')) }]
+  const target = join(ROOT, 'ws-hash-target')
+  rmSync(target, { recursive: true, force: true })
+  await assert.rejects(
+    () => restoreWorkspaceFiles({ sourceDir: source, key: 'w1', entries, targetPath: target, action: 'new', stagingTag: 'hashtest' }),
+    /哈希不符/,
+  )
+  assert.equal(existsSync(target), false, 'a failed hash must not leave a half-restored directory')
+  assert.deepEqual(readdirSync(ROOT).filter((name) => name.startsWith('.dshgo-restore-')), [], 'staging is cleaned up')
+})
+
+await testAsync('exec bits are restored and setuid is stripped', async () => {
+  const source = join(ROOT, 'ws-mode-source')
+  rmSync(source, { recursive: true, force: true })
+  mkdirSync(source, { recursive: true })
+  writeFileSync(join(source, 'tool.sh'), '#!/bin/sh\n')
+  writeFileSync(join(source, 'doc.txt'), 'doc\n')
+  chmodSync(join(source, 'tool.sh'), 0o4755)
+  const entries = [
+    { path: 'workspace/w1/tool.sh', bytes: 10, sha256: sha(Buffer.from('#!/bin/sh\n')), x: true },
+    { path: 'workspace/w1/doc.txt', bytes: 4, sha256: sha(Buffer.from('doc\n')) },
+  ]
+  const target = join(ROOT, 'ws-mode-target')
+  rmSync(target, { recursive: true, force: true })
+  const result = await restoreWorkspaceFiles({ sourceDir: source, key: 'w1', entries, targetPath: target, action: 'new', stagingTag: 'modetest' })
+  assert.equal(result.files, 2)
+  assert.equal(statSync(join(target, 'tool.sh')).mode & 0o7777, 0o700, 'the exec bit survives, setuid does not')
+  assert.equal(statSync(join(target, 'doc.txt')).mode & 0o7777, 0o600)
+})
+
+test('--workspace-map restores under a new path and creates the parents', () => {
+  const dir = makeWorkspace('ws-restore-map')
+  const home = workspaceHome('ws-restore-map-home', [dir])
+  const exp = cli(['export', '--with', 'workspace', '--settings', 'none', '--no-mirror'], home)
+  const mapped = join(ROOT, 'ws-mapped', 'deeper', 'target')
+  rmSync(join(ROOT, 'ws-mapped'), { recursive: true, force: true })
+  const res = restoreWorkspaceOnly(home, exp.result.name, ['--workspace-map', `${dir}=${mapped}`])
+  const row = res.result.report.workspaces[0]
+  assert.equal(row.targetPath, mapped)
+  assert.equal(row.mappedFrom, dir)
+  assert.equal(row.placement, 'new')
+  assert.ok(existsSync(join(mapped, 'src', 'index.js')), 'parents are created on demand')
+})
+
+test('--workspace-dir restores a single workspace to a chosen directory', () => {
+  const dir = makeWorkspace('ws-chosen')
+  const home = workspaceHome('ws-chosen-home', [dir])
+  const exp = cli(['export', '--with', 'workspace', '--settings', 'none', '--no-mirror'], home)
+  const chosen = join(ROOT, 'ws-chosen-target')
+  rmSync(chosen, { recursive: true, force: true })
+  const res = restoreWorkspaceOnly(home, exp.result.name, ['--workspace-dir', chosen])
+  const row = res.result.report.workspaces[0]
+  assert.equal(row.targetPath, chosen)
+  assert.equal(row.placement, 'new')
+  assert.ok(existsSync(join(chosen, 'src', 'index.js')))
+})
+
+test('an unwritable original parent falls back under DSH_HOME', () => {
+  const home = join(ROOT, 'ws-fallback-home')
+  const fallbackRoot = join(home, 'dsh-go-backup', 'restored')
+  const plan = planWorkspaceTarget({
+    originalPath: '/root/workspace',
+    stamp: '20261210-000000',
+    fallbackRoot,
+    writable: (dir) => dir.startsWith(home),
+  })
+  assert.equal(plan.action, 'fallback')
+  assert.equal(plan.targetPath, join(fallbackRoot, '20261210-000000', 'workspace'))
+})
+
+test('a nested workspace is skipped unless it is named explicitly', () => {
+  const parent = join(ROOT, 'ws-nested')
+  rmSync(parent, { recursive: true, force: true })
+  mkdirSync(parent, { recursive: true })
+  writeFileSync(join(parent, 'top.txt'), 'top\n')
+  makeWorkspace('ws-nested/child')
+  const child = join(parent, 'child')
+  const home = workspaceHome('ws-nested-home', [parent])
+  writeSession(home, { id: 'session-nested-child', cwd: child, events: events(1, 'child') })
+  const exp = cli(['export', '--with', 'workspace', '--settings', 'none', '--no-mirror'], home)
+  const keys = Object.fromEntries(exp.result.workspaces.map((entry) => [entry.path, entry.key]))
+  const parentKey = keys[parent]
+  const childKey = keys[child]
+  assert.ok(parentKey && childKey, 'both the parent and the nested workspace were exported')
+  rmSync(parent, { recursive: true, force: true })
+
+  const all = restoreWorkspaceOnly(home, exp.result.name)
+  assert.deepEqual(all.result.report.workspaces.map((entry) => entry.key), [parentKey])
+  const skipped = all.result.report.workspaceSkipped.find((entry) => entry.key === childKey)
+  assert.ok(skipped, 'the nested workspace is reported as skipped')
+  assert.match(skipped.reason, /已包含在工作区/)
+  assert.ok(existsSync(join(parent, 'child', 'src', 'index.js')), 'the child content arrives with the parent')
+
+  // naming it explicitly restores it on its own (beside the parent copy)
+  const named = cli(['restore', exp.result.name, '--session', 'none', '--workspace', childKey, '--settings', 'none'], home)
+  const row = named.result.report.workspaces[0]
+  assert.equal(row.key, childKey)
+  assert.match(row.targetPath, /child-restored-\d{8}-\d{6}$/)
+  assert.ok(existsSync(join(row.targetPath, 'src', 'index.js')))
+})
+
+test('restore --all restores the workspace before the session that needs it', () => {
+  const dir = makeWorkspace('ws-all')
+  const home = workspaceHome('ws-all-home', [dir])
+  const exp = cli(['export', '--with', 'sessions,settings,workspace', '--settings', 'none', '--no-mirror'], home)
+  rmSync(dir, { recursive: true, force: true })
+  const res = cli(['restore', exp.result.name, '--all'], home)
+  assert.equal(res.ok, true)
+  const workspace = res.result.report.workspaces[0]
+  assert.equal(workspace.action, 'restored')
+  assert.equal(workspace.targetPath, dir)
+  assert.ok(res.result.report.sessions.length > 0, 'the session whose cwd came back is restored')
+  assert.equal(existsSync(join(dir, 'src', 'index.js')), true)
+})
+
+test('unrestorable sessions no longer abort the rest of the restore', () => {
+  const dir = makeWorkspace('ws-partial')
+  const home = workspaceHome('ws-partial-home', [dir])
+  mkdirSync(join(home, 'dsh-go'), { recursive: true })
+  writeFileSync(join(home, 'dsh-go', 'ui.json'), '{"theme":"after"}\n')
+  const exp = cli(['export', '--with', 'sessions,settings', '--settings', 'ui', '--no-mirror'], home)
+  rmSync(dir, { recursive: true, force: true })
+  const res = cli(['restore', exp.result.name, '--settings', 'ui'], home)
+  assert.equal(res.ok, true, 'a skipped session class must not fail the whole restore')
+  assert.equal(res.result.report.sessions.length, 0)
+  assert.equal(res.result.report.settings.some((entry) => entry.action === 'restored'), true)
+  assert.ok(res.result.report.warnings.some((warning) => warning.includes('没有可恢复的会话')))
+  assert.equal(cli(['status'], home).result.status.state, 'partial')
+})
+
+test('--workspace rejects a key the archive does not have', () => {
+  const dir = makeWorkspace('ws-unknown-key')
+  const home = workspaceHome('ws-unknown-key-home', [dir])
+  const exp = cli(['export', '--with', 'workspace', '--settings', 'none', '--no-mirror'], home)
+  const res = cliFail(['restore', exp.result.name, '--session', 'none', '--workspace', 'w9', '--settings', 'none'], home)
+  assert.ok(res !== null)
+  assert.match(res.error, /归档里没有这个工作区/)
+})
+
+test('restore refuses a workspace that points at a system root', () => {
+  const dir = makeWorkspace('ws-hostile')
+  const home = workspaceHome('ws-hostile-home', [dir])
+  const exp = cli(['export', '--with', 'workspace', '--settings', 'none', '--no-mirror'], home)
+  const hostile = repackArchive(exp.result.archive, (root) => {
+    const file = join(root, 'manifest.json')
+    const manifest = JSON.parse(readFileSync(file, 'utf8'))
+    manifest.workspaces[0].originalPath = '/'
+    writeFileSync(file, JSON.stringify(manifest))
+  })
+  const name = placeInPrivate(home, hostile, 'dshgo-backup-20990101-000000.tar')
+  const res = cli(['restore', name, '--session', 'none', '--workspace', 'all', '--settings', 'none'], home)
+  assert.equal(res.ok, true)
+  const row = res.result.report.workspaces[0]
+  assert.equal(row.action, 'failed')
+  assert.match(row.reason, /系统目录|DSH_HOME/)
+  assert.equal(cli(['status'], home).result.status.state, 'partial')
+  // the guard itself follows the export boundaries
+  assert.equal(restorableWorkspaceTarget('/', { dshHome: home }).ok, false)
+  assert.equal(restorableWorkspaceTarget(join(home, 'sessions', 'x'), { dshHome: home }).ok, false)
+  assert.equal(restorableWorkspaceTarget('relative/path', { dshHome: home }).ok, false)
+  assert.equal(restorableWorkspaceTarget(dir, { dshHome: home }).ok, true)
+})
+
+test('rollback moves a restored workspace aside instead of deleting it', () => {
+  const dir = makeWorkspace('ws-rollback')
+  const home = workspaceHome('ws-rollback-home', [dir])
+  const exp = cli(['export', '--with', 'workspace', '--settings', 'none', '--no-mirror'], home)
+  rmSync(dir, { recursive: true, force: true })
+  const restored = restoreWorkspaceOnly(home, exp.result.name)
+  const restoreId = restored.result.report.restoreId
+  assert.ok(existsSync(join(dir, 'src', 'index.js')))
+  const res = cli(['rollback', restoreId], home)
+  assert.equal(res.ok, true)
+  const row = res.result.workspaces[0]
+  assert.equal(row.action, 'moved-aside')
+  assert.equal(existsSync(dir), false)
+  assert.ok(existsSync(row.aside), 'the restored tree is kept under a rollback name')
+  assert.ok(existsSync(join(row.aside, 'src', 'index.js')))
 })
 
 rmSync(ROOT, { recursive: true, force: true })
