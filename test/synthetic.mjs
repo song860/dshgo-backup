@@ -554,6 +554,19 @@ test('export publishes the plugin package itself', () => {
   assert.equal(published.version, source.version)
   assert.equal(published.name, '@song860/dshgo-backup')
   assert.ok(published.dshGo?.contributes?.panels?.length >= 1, 'manifest lost the panel declaration')
+
+  // a .tgz next to the unpacked bundle: App "从本地导入" needs a file
+  const tarball = res.result.pluginBundle.tarball
+  assert.ok(tarball, 'tarball missing')
+  assert.equal(tarball.name, `song860-dshgo-backup-${source.version}.tgz`)
+  const tarPath = join(process.env.DSHGO_PERSISTENT_DIR, tarball.name)
+  assert.ok(existsSync(tarPath), 'tarball not written to shared storage')
+  assert.equal(tarball.bytes, statSync(tarPath).size)
+  assert.match(tarball.sha256, /^[0-9a-f]{64}$/)
+  const entries = execFileSync('tar', ['-tzf', tarPath], { encoding: 'utf8' }).trim().split('\n')
+  assert.ok(entries.includes('package/package.json'), 'npm-style root missing')
+  assert.ok(entries.includes('package/bin/dshgo-backup.mjs'), 'CLI missing from tarball')
+  assert.ok(entries.every((name) => name.startsWith('package/')), 'entries must stay under package/')
 })
 
 test('recovery note documents the reinstall steps', () => {
@@ -569,6 +582,25 @@ test('recovery note documents the reinstall steps', () => {
   // DSH_HOME instead of the author's /root/.dsh
   assert.ok(note.includes(`$DSH_HOME 当前是 ${SRC}`), 'note names the actual DSH_HOME')
   assert.equal(note.includes('/root/.dsh'), false, 'no hardcoded home directory')
+  // no-terminal route: the published tgz is named in the note
+  assert.match(note, /从本地导入/)
+  assert.match(note, /song860-dshgo-backup-\d+\.\d+\.\d+\.tgz/)
+})
+
+test('a new publish removes the previous tarball but never an unrecorded file', () => {
+  const shared = process.env.DSHGO_PERSISTENT_DIR
+  cli(['export'], SRC)
+  const metaPath = join(shared, 'plugin.json')
+  const meta = JSON.parse(readFileSync(metaPath, 'utf8'))
+  const oldName = 'dshgo-backup-0.0.1.tgz'
+  writeFileSync(join(shared, oldName), 'old')
+  writeFileSync(join(shared, 'user-kept.tgz'), 'keep')
+  writeFileSync(metaPath, JSON.stringify({ ...meta, tarball: { ...meta.tarball, name: oldName } }, null, 2))
+
+  const res = cli(['export'], SRC)
+  assert.equal(existsSync(join(shared, oldName)), false, 'recorded previous tarball removed')
+  assert.ok(existsSync(join(shared, 'user-kept.tgz')), 'unrecorded file untouched')
+  assert.ok(existsSync(join(shared, res.result.pluginBundle.tarball.name)), 'current tarball exists')
 })
 
 test('plugin package is published even when the CLI runs from a runtime copy', () => {

@@ -8,7 +8,7 @@ import { backupLayout, isInside, isoNow, persistentArchivesDir, persistentCliDir
 import { decodeLog, detectRootCompression, encodeLog, listSessionFiles, newSessionId, readHeader, supported, logName } from '../lib/core/session.mjs'
 import { MAX_ENTRIES, createArchive, extractArchive, listEntries, readMember, verifyArchiveShape } from '../lib/core/archive.mjs'
 import { MAX_MANIFEST_BYTES, assertManifest, createManifest, finalizeManifest, sha256File, serializeManifest, summarizeManifest } from '../lib/core/manifest.mjs'
-import { bundleDigest, bundleMetadata, copyPluginBundle, looksLikePlugin } from '../lib/core/plugin.mjs'
+import { bundleDigest, bundleMetadata, copyPluginBundle, looksLikePlugin, packPluginTarball } from '../lib/core/plugin.mjs'
 import { SETTINGS, SETTING_BY_KEY, exportSettings, rollbackSettings, restoreSettings, settingsForRestore } from '../lib/core/settings.mjs'
 import { WORKSPACE_MAX_BYTES, WORKSPACE_MAX_FILE_BYTES, WORKSPACE_MAX_FILES, WORKSPACE_SKIP_LIMIT, checkEntryBudget, checkWorkspaceLimits, collectWorkspaceFiles, copyWorkspaceFiles, describeSkipCounts, discoverWorkspaces, isProblemReason, planWorkspaceTarget, restorableWorkspaceTarget, restoreWorkspaceFiles, rollbackWorkspaces, selectWorkspacesForRestore, spaceNeeds } from '../lib/core/workspace.mjs'
 import { allocateSafeName, collectPluginFiles, copyPluginPlan, describePluginSkips, discoverNativePlugins } from '../lib/core/plugins.mjs'
@@ -517,7 +517,8 @@ async function cmdExport({ options }) {
       }
       pluginBundle = await publishPluginBundle(dshHome)
       if (pluginBundle === null) warnings.push('插件包未能发布到共享存储，重装后要手动重建插件')
-      if (publishPortableCli(pluginBundle?.path ?? null, dshHome) === null) warnings.push('命令行副本未能发布到共享存储')
+      if (publishPortableCli(pluginBundle, dshHome) === null) warnings.push('命令行副本未能发布到共享存储')
+      if (pluginBundle !== null && pluginBundle.tarball === null) warnings.push('插件 tgz 未能写入共享存储：App「从本地导入」不可用，仍可用目录方式安装')
     }
     addIndexEntry(layout, {
       file: name,
@@ -980,7 +981,8 @@ async function cmdExportSession({ options, positional }) {
       }
       pluginBundle = await publishPluginBundle(dshHome)
       if (pluginBundle === null) warnings.push('插件包未能发布到共享存储，重装后要手动重建插件')
-      if (publishPortableCli(pluginBundle?.path ?? null, dshHome) === null) warnings.push('命令行副本未能发布到共享存储')
+      if (publishPortableCli(pluginBundle, dshHome) === null) warnings.push('命令行副本未能发布到共享存储')
+      if (pluginBundle !== null && pluginBundle.tarball === null) warnings.push('插件 tgz 未能写入共享存储：App「从本地导入」不可用，仍可用目录方式安装')
     }
     pruneStores(layout, persistentArchivesDir(), retention(options))
     const result = {
@@ -1202,7 +1204,7 @@ async function cmdImport({ options, positional }) {
  * Publish the CLI itself next to the backups: after an uninstall the private
  * dir is gone, so the tool must live on shared storage with the archive.
  */
-function publishPortableCli(pluginDir = null, dshHome = null) {
+function publishPortableCli(bundle = null, dshHome = null) {
   try {
     const source = resolve(HERE, '..')
     const dest = persistentCliDir()
@@ -1216,7 +1218,7 @@ function publishPortableCli(pluginDir = null, dshHome = null) {
       const license = join(source, 'LICENSE')
       if (existsSync(license)) cpSync(license, join(dest, 'LICENSE'))
     }
-    writeFileSync(join(dest, '恢复说明.txt'), recoveryNote(pluginDir, dshHome))
+    writeFileSync(join(dest, '恢复说明.txt'), recoveryNote(bundle, dshHome))
     return dest
   } catch {
     return null
@@ -1308,6 +1310,7 @@ async function publishPluginBundle(dshHome) {
   const source = findPluginSource(dshHome)
   if (source === null) return null
   const layout = backupLayout(dshHome)
+  const oldMeta = readJson(join(persistentRoot(), 'plugin.json'), null)
   const dest = persistentPluginDir()
   const parent = dirname(dest)
   const tag = process.pid.toString(36)
@@ -1341,11 +1344,33 @@ async function publishPluginBundle(dshHome) {
     const mirrored = await bundleDigest(sharedStage)
     if (mirrored.sha256 !== digest.sha256) throw new Error('共享存储副本校验失败')
     replaceDir(sharedStage, dest, sharedBackup)
+    // a .tgz next to the unpacked bundle: the App's "从本地导入" takes a file,
+    // not a directory, so this is the no-terminal way back in
+    const fileBase = String(pkg.name).replace(/^@/, '').replace(/[\\/]/g, '-').replace(/[^0-9A-Za-z._-]/g, '-')
+    const versionTag = String(pkg.version ?? 'unknown').replace(/[^0-9A-Za-z._+-]/g, '_')
+    const tarballName = `${fileBase}-${versionTag}.tgz`
+    const tarballPath = join(persistentRoot(), tarballName)
+    let tarball = null
+    try {
+      const packed = packPluginTarball(layout.plugin, tarballPath, { stageRoot: join(layout.tmp, `plugin-tar-${tag}`) })
+      tarball = { name: tarballName, bytes: packed.bytes, sha256: await sha256File(tarballPath) }
+    } catch {
+      tarball = null
+    }
     writeJson(join(persistentRoot(), 'plugin.json'), {
       ...bundleMetadata(pkg, digest, isoNow()),
       files: digest.files.length,
+      tarball,
     })
-    return { path: dest, sha256: digest.sha256, version: pkg.version ?? null, files: digest.files.length, name: pkg.name }
+    // drop the tarball this plugin published last time; never an arbitrary file
+    const previous = oldMeta?.tarball?.name
+    if (tarball !== null && typeof previous === 'string' && previous !== tarballName) {
+      const target = join(persistentRoot(), previous)
+      if (basename(previous) === previous && previous.endsWith('.tgz') && isInside(persistentRoot(), target)) {
+        try { rmSync(target, { force: true }) } catch { /* leave it */ }
+      }
+    }
+    return { path: dest, sha256: digest.sha256, version: pkg.version ?? null, files: digest.files.length, name: pkg.name, tarball }
   } catch {
     if (!privateReady) rmSync(privateStage, { recursive: true, force: true })
     rmSync(sharedStage, { recursive: true, force: true })
@@ -1356,12 +1381,14 @@ async function publishPluginBundle(dshHome) {
 function publishedPluginInfo(layout) {
   if (!existsSync(persistentPluginDir())) return null
   const meta = readJson(layout.pluginMeta, null)
-  return { path: persistentPluginDir(), sha256: meta?.sha256 ?? null, version: meta?.packageVersion ?? null }
+  return { path: persistentPluginDir(), sha256: meta?.sha256 ?? null, version: meta?.packageVersion ?? null, tarball: meta?.tarball ?? null }
 }
 
-function recoveryNote(pluginDir, dshHome = null) {
+function recoveryNote(bundle = null, dshHome = null) {
+  const pluginDir = bundle?.path ?? null
   const bundleDir = persistentPluginDir()
   const cliPath = join(persistentCliDir(), 'bin', 'dshgo-backup.mjs')
+  const tarballPath = typeof bundle?.tarball?.name === 'string' ? join(persistentRoot(), bundle.tarball.name) : null
   const pluginStatus = pluginDir === null
     ? '插件包：本次没能更新（找不到插件源码），这里保留的是上次发布的版本。'
     : `插件包：${pluginDir}（v${PLUGIN_VERSION}，本次已更新）`
@@ -1382,6 +1409,9 @@ function recoveryNote(pluginDir, dshHome = null) {
     '  dsh plugin --profile web add "$DSH_HOME/dsh-go/plugins/dshgo-backup"',
     '',
     '  # 3) 重启引擎：App →「引擎」页 → 重启；面板和「导出此对话」才会出现',
+    '',
+    '  # 不想用终端：App「设置 › 插件 › 已安装 › 从本地导入」选这个文件（重装后同样有效）：',
+    tarballPath === null ? '  #   本次没生成 tgz（共享目录不可写或打包失败），用上面的目录方式' : `  #   ${tarballPath}`,
     '',
     '  # 想升级到归档里的版本（离线；先按第二节 import 归档）：',
     `  node "${cliPath}" restore <归档名> --plugins @song860/dshgo-backup --force`,
@@ -1558,7 +1588,8 @@ async function cmdSync({ options }) {
   const pruned = pruneStores(layout, persistentArchivesDir(), retention(options)).removed
   const plugin = await publishPluginBundle(dshHome)
   if (plugin === null) warnings.push('插件包未能发布到共享存储，重装后要手动重建插件')
-  const cli = publishPortableCli(plugin?.path ?? null, dshHome)
+  const cli = publishPortableCli(plugin, dshHome)
+  if (plugin !== null && plugin.tarball === null) warnings.push('插件 tgz 未写入共享存储：App「从本地导入」不可用')
   return { ok: true, result: { mirrored, kept, skipped, pruned, cli, plugin, warnings, dir: persistentArchivesDir() } }
 }
 
@@ -2327,6 +2358,7 @@ function printHuman(command, result) {
     }
     if (value.persistentPath) console.log(`  已同步到：${value.persistentPath}`)
     if (value.pluginBundle) console.log(`  插件包：${value.pluginBundle.path}（sha256 ${String(value.pluginBundle.sha256).slice(0, 12)}）`)
+    if (value.pluginBundle?.tarball) console.log(`  插件 tgz：${value.pluginBundle.tarball.name}（sha256 ${String(value.pluginBundle.tarball.sha256).slice(0, 12)}）`)
     if (value.exportedTo && value.exportedTo !== value.persistentPath) console.log(`  已复制到：${value.exportedTo}`)
     if (value.skipped?.length) console.log(`  跳过：${value.skipped.length} 项`)
     for (const warning of value.warnings ?? []) console.log(`  ⚠ ${warning}`)
@@ -2414,6 +2446,7 @@ function printHuman(command, result) {
     console.log(`已同步 ${value.mirrored.length} 份到 ${value.dir}`)
     if (value.cli) console.log(`命令行副本：${value.cli}`)
     if (value.plugin) console.log(`插件包副本：${value.plugin.path}（sha256 ${String(value.plugin.sha256).slice(0, 12)}）`)
+    if (value.plugin?.tarball) console.log(`插件 tgz：${value.plugin.tarball.name}（sha256 ${String(value.plugin.tarball.sha256).slice(0, 12)}）`)
     return
   }
   if (command === 'info') {

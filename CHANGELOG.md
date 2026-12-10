@@ -37,15 +37,19 @@
   「全部恢复」仍然不含插件。新增任务阶段 `install-plugin`。
 - 输出：`restore` 的文本结果列出每个插件的安装结果与 `.bak` 路径；报告新增 `plugins`（含跳过的条目）；
   任务状态新增 `plugins: {installed, failed, skipped}` 与 `pluginNames`；归档里有插件但本次没装时会写警告。
+- 导出/`sync` 同时发布 `<共享存储>/<包名>-<版本>.tgz`（npm 形状，`package/` 根）：重装后可用
+  App「从本地导入」装回，不需要终端；`plugin.json` 记录 `{name, bytes, sha256}`，下次发布只删除
+  上一次记录过的旧 tgz，不碰未记录的文件；生成失败时只警告，目录方式仍可用。
 - 恢复说明不再写死 `/root/.dsh`：写入本次实际 `DSH_HOME`（桌面与他人的机器上同样正确），
   并加回归断言（说明里不得出现 `/root/.dsh`）。
-- 测试：合成测试 124 → **140 项全过**，`panel-smoke` 通过。新增 16 项：本地插件装回并调用 `dsh plugin add`、
+- 测试：合成测试 124 → **141 项全过**，`panel-smoke` 通过。新增 17 项：本地插件装回并调用 `dsh plugin add`、
   已存在默认跳过（含 `--allow-oversize` 不覆盖）、profile 已登记跳过、不可恢复跳过并 `partial`、
   未知/不可恢复包名退出 3、`--plugins` 默认不装、共享盘归档须先 `import`、`add` 失败回滚
   （package.json/lockfile/node_modules/目标目录）、`--force` 失败时旧目录复原、`dsh` 不在 PATH、
   `engines.dsh` 不匹配与 `--allow-engine` 的 allow-version → add 顺序、npm 插件按版本安装、
   `engines.dsh` 范围比较与 300 s 超时常量、`auto` 在本机未装时装回插件自身、已安装时跳过并提示
-  `--force`（显式点名 + `--force` 覆盖改名）、npm 安装的备份插件自身仍整包打包并可离线装回。
+  `--force`（显式点名 + `--force` 覆盖改名）、npm 安装的备份插件自身仍整包打包并可离线装回、
+  导出同时发布 npm 形状 tgz（`package/` 根、可解出 CLI）且旧 tgz 只删记录过的那个。
   面板 smoke 新增插件入口、确认态、冲突文案与
   「全部恢复不装插件」的断言。
 - 真机数据（2026-12-10，只读真实 `profiles`/`dsh-go/plugins`/`sessions` 副本 + 临时 `DSH_HOME` + PATH 上的
