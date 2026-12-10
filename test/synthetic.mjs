@@ -2821,7 +2821,7 @@ test('an npm-installed backup plugin is packed so the archive can bootstrap itse
   assert.equal(row.kind, 'local', 'the tool is packed, not only recorded')
   assert.ok(row.files > 0, 'files travel in the archive')
   assert.ok(
-    exp.result.warnings.some((line) => line.includes('可离线自举')),
+    exp.result.warnings.some((line) => line.includes('tar 解出 CLI')),
     'the report explains why an npm package was packed',
   )
 

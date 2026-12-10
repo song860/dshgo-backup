@@ -27,7 +27,8 @@
   已安装时警告写明 `--plugins @song860/dshgo-backup --force` 才能覆盖/升级；显式点名装回时警告
   「当前运行的副本会被替换，装完需重启引擎」。
 - npm 安装的插件不进包：按 `name@version` 交给 `dsh plugin add` 联网装（无 integrity 校验，见已知限制）。
-  **例外**：备份插件自身即使来自 npm 也整包打包源码（`kind` 记 local），归档可离线自举。
+  **例外**：备份插件自身即使来自 npm 也整包打包源码（`kind` 记 local），归档内含可直接运行的 CLI
+  （需手动 `tar -xf` 解出，不会自动安装）。
 - sidecar 摘要的 `plugins` 从 `{name, version}` 扩展为 `{name, version, safeName, kind, restorable, problem?}`：
   面板要在动手之前就显示「已存在 · 将跳过」。旧 sidecar 没有这些字段时按「可恢复」处理（与 CLI 同规则）。
 - 面板：选中带插件的备份后多一行「恢复插件（N 个，可装回 M 个 · 需重启引擎）」，进去逐项「装回」；

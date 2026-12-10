@@ -643,7 +643,7 @@ function exportPlugins({ dshHome, layout, job, staging, options, manifest, warni
     }
     if (plugin.kind === 'npm') {
       plugin.kind = 'local'
-      warnings.push(`插件 ${plugin.name} 是 npm 包，已额外打包源码：归档自带这个工具，可离线自举`)
+      warnings.push(`插件 ${plugin.name} 是 npm 包，已额外打包源码：未装插件时可用 tar 解出 CLI 再恢复（不联网，需手动）`)
     }
     try {
       collected.push({ plugin, plan: collectPluginFiles(plugin.sourcePath, { includeNodeModules }) })
@@ -1408,6 +1408,8 @@ function recoveryNote(pluginDir, dshHome = null) {
     '- engines.dsh 与本机不匹配时默认拒绝；确认可用再加 --allow-engine（会写一条只对该版本生效的豁免）。',
     '- 恢复会生成新会话 id，不覆盖、不删除任何已有对话。',
     '- 恢复是写盘操作；如果 App 会话列表没变化，先重进列表，仍看不到再重启引擎。',
+    '- 共享 cli/ 和 npm 都不可用时：含插件的归档里自带本插件源码，可 tar -xf 取出 plugins/ 下的本插件目录，',
+    '  直接 node bin/dshgo-backup.mjs 运行（不联网）；它不会自动安装，装完仍要重启引擎。',
     '- 恢复设置（ui.json / AGENTS.md / 引擎渠道）需要重启 App 或引擎。',
     '- 凭据不在备份里，模型渠道可能需要重新填写 Key。',
     '- 私钥/令牌不在备份里。备份含聊天记录，注意共享存储的可见性。',

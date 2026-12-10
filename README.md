@@ -277,8 +277,16 @@ node "/sdcard/Download/DSH-Go/cli/bin/dshgo-backup.mjs" restore <归档名> --se
 恢复只读**私有目录**：共享存储里的归档要先 `import`（复制进私有目录并打印 sha256），
 `--recover-shared` 会让 `restore` 自动先导入。面板点恢复时已经默认带这个旗标。
 
-如果备份时带了插件（`--with plugins`），归档里也含本插件自身的源码（即使它是 npm 装的）：
-离线且没有共享存储副本时，可以直接 `tar -xf <归档> plugins/<safeName>` 取出 `bin/dshgo-backup.mjs` 运行。
+如果备份时带了插件（`--with plugins`），归档里也含本插件自身的源码（即使它是 npm 装的）。
+但这**不会让 App 自动装回插件**——它只是让归档里有一份能直接运行的 CLI。没有共享 `cli/`、没有 npm 时：
+
+```sh
+tar -xf <归档> plugins/<safeName>
+node "plugins/<safeName>/bin/dshgo-backup.mjs" restore <归档> --plugins auto --session none --settings none
+```
+
+装完重启引擎，面板才会出现。需要终端和 `node`/`dsh`；想完全不用终端，就在重装前留一份
+Releases 里的 `.tgz`，用 App `设置 › 插件 › 已安装 › 从本地导入` 安装。
 
 ## 恢复行为
 
