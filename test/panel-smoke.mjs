@@ -103,6 +103,12 @@ const statusFile = () => {
 }
 
 const panelView = () => registered.panels.backup.view({}, { locale: 'zh-CN' })
+const detailJson = () => {
+  registered.panels.backup.actions.openResult()
+  const json = JSON.stringify(panelView())
+  registered.panels.backup.actions.closeResult()
+  return json
+}
 const rowsOf = (node) => node.children.filter((child) => child.type === 'list').flatMap((child) => child.items)
 const rangeNode = () => panelView().children.find((node) => node.type === 'options')
 
@@ -180,7 +186,9 @@ assert.ok(firstSidecar.settings.length >= 1, 'settings were part of the scope')
 
 const view2 = registered.panels.backup.view({}, { locale: 'zh-CN' })
 const viewText = JSON.stringify(view2)
-assert.ok(viewText.includes('备份数量'))
+registered.panels.backup.actions.openSettings()
+assert.ok(JSON.stringify(registered.panels.backup.view({}, { locale: 'zh-CN' })).includes('备份数量'), 'details live in 设置与说明')
+registered.panels.backup.actions.closeSettings()
 // no raw english phase leaked into the status line
 assert.equal(/\bdone\b|\bfailed\b/.test(viewText), false, 'view leaks raw phase: ' + viewText.slice(0, 200))
 // status line reports the finished backup in Chinese
@@ -197,7 +205,10 @@ const pick = registered.panels.backup.actions.pick({}, { value: { index: '0' } }
 assert.ok(pick.patch.selectedLabel.startsWith('已选择'))
 // the picked row must be visibly marked, and the view must re-render
 assert.equal(pick.refresh, true, 'pick should refresh so the marker moves')
-assert.ok(JSON.stringify(registered.panels.backup.view({}, { locale: 'zh-CN' })).includes('已选'), 'selected row marked')
+const pickedView = registered.panels.backup.view({}, { locale: 'zh-CN' })
+assert.ok(JSON.stringify(pickedView).includes('删除这份备份'), 'selecting shows the restore rows')
+const pickedRow = pickedView.children.find((node) => node.type === 'list').items.find((item) => item.tone === 'info')
+assert.ok(pickedRow, 'the picked archive is marked by tone')
 // cancel must clear the selection, not just toast
 const cancelled = registered.panels.backup.actions.restoreNow({}, { value: { confirmed: false } })
 assert.equal(cancelled.toast, '已取消')
@@ -205,7 +216,7 @@ assert.equal(cancelled.patch.selectedLabel, '未选择备份')
 // the App repaints list rows only when the view is re-requested: without refresh the
 // row keeps its "已选" marker while the label already says 未选择备份
 assert.equal(cancelled.refresh, true, 'cancel must refresh the view, not only patch the label')
-assert.equal(JSON.stringify(registered.panels.backup.view({}, { locale: 'zh-CN' })).includes('已选'), false, 'selection cleared')
+assert.equal(JSON.stringify(registered.panels.backup.view({}, { locale: 'zh-CN' })).includes('删除这份备份'), false, 'selection cleared')
 const restore = registered.panels.backup.actions.restoreNow({}, { value: { confirmed: true } })
 assert.equal(typeof restore.toast, 'string')
 
@@ -216,30 +227,30 @@ const firstTap = registered.panels.backup.actions.deleteSelected()
 assert.equal(firstTap.toast, '再点一次「确认删除所选」')
 assert.ok(existsSync(archive), 'first tap must not delete')
 const armedView = JSON.stringify(registered.panels.backup.view({}, { locale: 'zh-CN' }))
-assert.ok(armedView.includes('确认删除所选'), 'button should ask for confirmation')
+assert.ok(armedView.includes('再点一次确认删除'), 'the row asks for confirmation')
 
 const secondTap = registered.panels.backup.actions.deleteSelected()
 assert.equal(secondTap.toast, '已删除该备份')
 assert.equal(existsSync(archive), false, 'archive deleted')
 assert.equal(secondTap.patch.selectedLabel, '未选择备份')
 const afterView = registered.panels.backup.view({}, { locale: 'zh-CN' })
-assert.ok(!JSON.stringify(afterView).includes('确认删除所选'), 'disarmed after delete')
+assert.ok(!JSON.stringify(afterView).includes('再点一次确认删除'), 'disarmed after delete')
 
 // the recovery note opens inside the panel (no file-open effect exists in the protocol)
 const mainView = registered.panels.backup.view({}, { locale: 'zh-CN' })
 const actionsNode = mainView.children.find((node) => node.type === 'actions')
-assert.equal(actionsNode.items.length, 4, 'four actions: backup / delete / refresh / note')
-assert.ok(actionsNode.items.some((item) => item.action === 'toggleNote'), 'note button present')
+assert.equal(actionsNode.items.length, 2, 'two actions: backup / refresh')
+assert.ok(mainView.children.some((node) => node.type === 'list' && node.items.some((item) => item.action === 'openSettings')), 'settings entry present')
 
-const opened = registered.panels.backup.actions.toggleNote()
+const opened = registered.panels.backup.actions.openNote()
 assert.equal(opened.refresh, true)
 const noteViewJson = JSON.stringify(registered.panels.backup.view({}, { locale: 'zh-CN' }))
 assert.ok(noteViewJson.includes('恢复说明'), 'note view renders the note')
 assert.ok(noteViewJson.includes('dsh plugin --profile web add'), 'note keeps the reinstall steps')
 const copied = registered.panels.backup.actions.copyNote()
 assert.ok(typeof copied.copy === 'string' && copied.copy.includes('恢复说明'), 'copy carries the note text')
-registered.panels.backup.actions.toggleNote()
-assert.ok(JSON.stringify(registered.panels.backup.view({}, { locale: 'zh-CN' })).includes('备份数量'), 'back to the panel')
+registered.panels.backup.actions.closeNote()
+assert.ok(JSON.stringify(registered.panels.backup.view({}, { locale: 'zh-CN' })).includes('设置与说明'), 'back to the panel')
 
 // the delete test removed every archive: make a fresh one for the picker
 execFileSync(process.execPath, [new URL('../bin/dshgo-backup.mjs', import.meta.url).pathname, 'export', '--dsh-home', HOME, '--json'], {
@@ -259,7 +270,7 @@ const pickerEntry = withPicker.children
   .flatMap((node) => node.items)
   .find((item) => item.action === 'openPicker')
 assert.ok(pickerEntry, 'multi-session archive must offer 挑会话')
-assert.equal(pickerEntry.title, '挑一个会话恢复')
+assert.equal(pickerEntry.title, '恢复一个会话')
 
 // Reproduce the reported bug: the sidecar keeps scan order, the picker paints
 // newest-first. Rewrite the sidecar ascending so the two orders are exact mirrors.
@@ -490,7 +501,7 @@ assert.match(pluginRowOf().subtitle, /已存在 · 将跳过（命令行 --force
 const refusedInstall = registered.panels.backup.actions.installPlugin({}, { value: pluginRowOf().action.args })
 assert.match(refusedInstall.toast, /--force/, 'the panel says where the override lives')
 registered.panels.backup.actions.closePlugins()
-assert.ok(JSON.stringify(registered.panels.backup.view({}, { locale: 'zh-CN' })).includes('备份数量'), 'back from the plugin view')
+assert.ok(JSON.stringify(registered.panels.backup.view({}, { locale: 'zh-CN' })).includes('设置与说明'), 'back from the plugin view')
 
 // 全部恢复 must not install plugins: it is a data restore, not a code change
 writeSmokePlugin('local-second')
@@ -641,7 +652,7 @@ writeFileSync(join(HOME, 'dsh-go-backup', 'jobs', privateOnlyJob, 'status.json')
 }))
 const privateView = JSON.stringify(panelView())
 assert.ok(privateView.includes('只在私有目录'), 'a private-only archive is called out')
-assert.ok(privateView.includes('卸载 App 会一起丢失'), 'the callout says what is at stake')
+assert.ok(privateView.includes('卸载 App 会一起丢'), 'the callout says what is at stake')
 rmSync(join(HOME, 'dsh-go-backup', 'jobs', privateOnlyJob), { recursive: true, force: true })
 
 // a finished restore has to say where it landed: the app's workspace list is
@@ -667,9 +678,10 @@ writeFileSync(join(HOME, 'dsh-go-backup', 'jobs', restoreJob, 'status.json'), JS
   },
   error: null,
 }))
-const landedJson = JSON.stringify(panelView())
-assert.ok(landedJson.includes(landedWs), 'the panel names the directory the restore wrote')
-assert.ok(landedJson.includes('添加工作区'), 'the panel says the app list needs a manual add')
+assert.ok(JSON.stringify(panelView()).includes('落点与提醒'), 'the result is one tap away')
+const landedJson = detailJson()
+assert.ok(landedJson.includes(landedWs), 'the detail view names the directory the restore wrote')
+assert.ok(landedJson.includes('添加工作区'), 'and says the app list needs a manual add')
 const copiedRow = registered.panels.backup.actions.copyPath({}, { value: { path: landedWs } })
 assert.equal(copiedRow.copy, landedWs, 'tapping the row copies the path')
 assert.equal(copiedRow.toast, '路径已复制')
@@ -696,10 +708,10 @@ writeFileSync(join(HOME, 'dsh-go-backup', 'jobs', autoJob, 'status.json'), JSON.
 }))
 registryEnabled = true
 const pendingJson = JSON.stringify(panelView())
-assert.ok(pendingJson.includes('正在加入 App 的工作区列表'), `registration starts as pending: ${pendingJson.slice(0, 120)}`)
+assert.ok(pendingJson.includes('正在加入工作区'), `registration starts as pending: ${pendingJson.slice(0, 120)}`)
 await new Promise((resolve) => setTimeout(resolve, 20))
-const addedJson = JSON.stringify(panelView())
-assert.ok(addedJson.includes('已自动加入 App 的工作区列表'), 'the landing directory is added to the host registry')
+const addedJson = detailJson()
+assert.ok(addedJson.includes('已加入 App 的工作区列表'), 'the landing directory is added to the host registry')
 assert.deepEqual(fakeRegistry.created, [autoWs], 'the host create() got the restored path')
 
 // a refused create falls back to the manual instruction instead of lying
@@ -723,7 +735,7 @@ writeFileSync(join(HOME, 'dsh-go-backup', 'jobs', failedJob, 'status.json'), JSO
 fakeRegistry.fail = '路径不存在'
 panelView()
 await new Promise((resolve) => setTimeout(resolve, 20))
-const refusedJson = JSON.stringify(panelView())
+const refusedJson = detailJson()
 assert.ok(refusedJson.includes('自动加入失败'), 'a refused create says so')
 assert.ok(refusedJson.includes('添加工作区'), 'and keeps the manual instruction')
 fakeRegistry.fail = null
@@ -748,7 +760,7 @@ writeFileSync(join(HOME, 'dsh-go-backup', 'jobs', goneJob, 'status.json'), JSON.
 fakeRegistry.created = []
 panelView()
 await new Promise((resolve) => setTimeout(resolve, 20))
-const goneJson = JSON.stringify(panelView())
+const goneJson = detailJson()
 assert.ok(goneJson.includes('已经不在了'), 'a deleted landing directory gets a plain explanation')
 assert.deepEqual(fakeRegistry.created, [], 'a missing directory is never handed to the registry')
 
@@ -764,7 +776,7 @@ const freshPanel = await import(`../lib/index.js?again=${Date.now()}`)
 freshPanel.apply({ inject: (names, fn) => fn(hostCtx(restarted)) })
 const reopenedJson = JSON.stringify(restarted.panels.backup.view({}, { locale: 'zh-CN' }))
 assert.deepEqual(fakeRegistry.created, [], 'a reopened panel does not re-add an already handled restore')
-assert.ok(reopenedJson.includes('已经不在了'), 'it shows the saved outcome instead of "正在加入"')
+assert.ok(reopenedJson.includes('目录已不在'), 'the saved outcome shows instead of "正在加入"')
 
 rmSync(join(HOME, 'dsh-go-backup', 'jobs', autoJob), { recursive: true, force: true })
 rmSync(join(HOME, 'dsh-go-backup', 'jobs', failedJob), { recursive: true, force: true })
