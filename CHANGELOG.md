@@ -1,5 +1,14 @@
 # 变更记录
 
+## 0.1.25 — 2026-12-10
+
+- 修复：`restore --plugins` 里的 `dsh plugin ...` 子进程原先继承**环境里的** `DSH_HOME`，
+  用 `--dsh-home` 跑恢复时会把插件装到另一个 home（默认 `~/.dsh`）的 profile。现在显式传
+  `DSH_HOME=<本次 dshHome>`，`allow-version` 与 `add` 两条命令都走同一份环境。
+  面板路径本来就在 `startCli` 里设了 `DSH_HOME`，不受影响。
+- 测试：stub `dsh` 记录子进程的 `DSH_HOME`，断言它等于 `--dsh-home`；合成 145 项全过。
+- 0.1.24 已发布到 npm（latest）与 GitHub Release，但不含这条修复。
+
 ## 0.1.24 — 2026-12-10
 
 - 面板「立即备份」改成**范围视图**：会话 / 设置 / 工作区 / 插件四个勾选框，各带数量与大小，

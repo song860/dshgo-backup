@@ -1708,6 +1708,9 @@ function restorePluginSelection({ dshHome, layout, job, manifest, verified, opti
   const force = options.force === true
   const allowEngine = options['allow-engine'] === true
   const registered = registeredPlugins(dshHome)
+  // pin the home for `dsh plugin ...`: with --dsh-home the child would otherwise
+  // read the ambient DSH_HOME and install into a different profile
+  const childEnv = { ...process.env, DSH_HOME: dshHome }
   for (let index = 0; index < selected.length; index++) {
     const entry = selected[index]
     writeStatus(layout, job.id, {
@@ -1795,12 +1798,12 @@ function restorePluginSelection({ dshHome, layout, job, manifest, verified, opti
       }
 
       if (needsExemption) {
-        const allowed = runDshPlugin(['--profile', profile, 'allow-version', `${entry.name}@${entry.version}`, '--dsh-version', currentDsh, '--accept-risk'])
+        const allowed = runDshPlugin(['--profile', profile, 'allow-version', `${entry.name}@${entry.version}`, '--dsh-version', currentDsh, '--accept-risk'], { env: childEnv })
         if (!allowed.ok) throw new Error(`版本豁免失败：${allowed.reason}`)
         warnings.push(`已为 ${entry.name}@${entry.version} 写入 DSH ${currentDsh} 的精确版本豁免（只对该版本有效）`)
       }
       const spec = row.kind === 'npm' ? `${entry.name}@${entry.version}` : targetPath
-      const added = runDshPlugin(['--profile', profile, 'add', spec])
+      const added = runDshPlugin(['--profile', profile, 'add', spec], { env: childEnv })
       if (!added.ok) throw new Error(added.reason)
 
       row.action = 'installed'

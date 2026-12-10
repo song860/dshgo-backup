@@ -81,9 +81,13 @@ function stubDsh({ exit = 0, corrupt = null, marker = '{"broken":true}\n', mkdir
   const dir = join(ROOT, `stub-bin-${stubDsh.count++}`)
   mkdirSync(dir, { recursive: true })
   const log = join(dir, 'calls.log')
+  const envLog = join(dir, 'env.log')
   const lines = [
     '#!/bin/sh',
     `printf '%s\\n' "$*" >> "${log}"`,
+    // the child must inherit the same DSH_HOME as the restore, otherwise a
+    // --dsh-home run would install into somebody else's profile
+    `printf 'DSH_HOME=%s\\n' "\${DSH_HOME-}" >> "${envLog}"`,
   ]
   if (corrupt !== null) lines.push(`printf '%s' '${marker.replace(/'/g, "'\\''")}' > "${corrupt}"`)
   if (makeDir !== null) lines.push(`mkdir -p "${makeDir}"`)
@@ -98,6 +102,10 @@ function stubDsh({ exit = 0, corrupt = null, marker = '{"broken":true}\n', mkdir
     calls() {
       if (!existsSync(log)) return []
       return readFileSync(log, 'utf8').split('\n').filter(Boolean)
+    },
+    envCalls() {
+      if (!existsSync(envLog)) return []
+      return readFileSync(envLog, 'utf8').split('\n').filter(Boolean)
     },
   }
 }
@@ -2684,6 +2692,7 @@ test('restore --plugins installs a local plugin and calls dsh plugin add', () =>
   assert.equal(calls.length, 1, 'one add call')
   assert.match(calls[0], /^plugin --profile web add /)
   assert.ok(calls[0].includes(target), 'add points at the restored copy')
+  assert.equal(stub.envCalls()[0], `DSH_HOME=${home}`, 'the child runs against --dsh-home, not the ambient home')
   const row = res.result.report.plugins[0]
   assert.equal(row.action, 'installed')
   assert.equal(row.name, 'local-thing')
