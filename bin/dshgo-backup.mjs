@@ -1374,6 +1374,11 @@ function recoveryNote(pluginDir) {
     '',
     '  # 3) 重启引擎：App →「引擎」页 → 重启；面板和「导出此对话」才会出现',
     '',
+    '  # 想升级到归档里的版本（离线；先按第二节 import 归档）：',
+    `  node "${cliPath}" restore <归档名> --plugins @song860/dshgo-backup --force`,
+    '  # 也可以装 npm 上已发布的版本（要联网；npm 的 latest 可能比归档旧）：',
+    '  dsh plugin --profile web add @song860/dshgo-backup',
+    '',
     '  $DSH_HOME 默认就是 /root/.dsh；变量没设置时把上面的 $DSH_HOME 换成 /root/.dsh。',
     '  目录名不要求等于包名；插件包只含运行所需文件（package.json、lib/、bin/、cordis.patch.yml、README.md），不含 test/。',
     '  装回后不用导入备份：面板直接读这个共享目录，原有备份会立刻出现在列表里。',
@@ -1385,7 +1390,7 @@ function recoveryNote(pluginDir) {
     `  node "${cliPath}" verify <归档名>`,
     `  node "${cliPath}" restore <归档名> --settings default`,
     `  node "${cliPath}" restore <归档名> --workspace all --session none --settings none   # 只恢复工作区文件`,
-    `  node "${cliPath}" restore <归档名> --plugins auto --session none --settings none     # 装回备份里的原生插件`,
+    `  node "${cliPath}" restore <归档名> --plugins auto --session none --settings none     # 装回原生插件；本机没装备份插件时连它一起装回`,
     '',
     '说明：',
     '- 恢复只读私有目录：共享存储里的归档要先 import；面板点恢复会自动导入。',
@@ -1783,6 +1788,23 @@ function restorePluginSelection({ dshHome, layout, job, manifest, verified, opti
   return results
 }
 
+/**
+ * Whether this host already has the backup plugin installed: a registered
+ * profile, or a directory a previous restore left behind. After an app reinstall
+ * neither exists, and `auto` should put the plugin back like any other one; when
+ * it does exist, replacing live code is exactly what `auto` must not do.
+ */
+function pluginInstalledHere(dshHome, entry) {
+  try {
+    if (registeredPlugins(dshHome).has(entry.name)) return true
+  } catch { /* unreadable profile: fall through to the directory check */ }
+  try {
+    return typeof entry.safeName === 'string' && existsSync(pluginTargetPath(dshHome, entry.safeName))
+  } catch {
+    return false
+  }
+}
+
 async function cmdRestore({ options, positional }) {
   const target = positional[0]
   if (!target) {
@@ -2043,12 +2065,14 @@ async function cmdRestore({ options, positional }) {
     let pluginResults = []
     let pluginSkipped = []
     if (withPlugins) {
+      const selfEntry = (manifest.plugins ?? []).find((entry) => entry.name === PLUGIN_NAME && entry.restorable !== false)
+      const selfInstalled = selfEntry !== undefined && pluginInstalledHere(dshHome, selfEntry)
       let selection
       try {
         selection = selectPluginsForRestore({
           plugins: manifest.plugins ?? [],
           value: options.plugins,
-          self: PLUGIN_NAME,
+          self: selfInstalled ? PLUGIN_NAME : null,
         })
       } catch (error) {
         // a name the user asked for that cannot be installed: nothing written yet
@@ -2056,11 +2080,13 @@ async function cmdRestore({ options, positional }) {
       }
       if ((manifest.plugins ?? []).length === 0) warnings.push('归档里没有插件，--plugins 未安装任何东西')
       // replacing the copy that is running now is worth a line of its own: `auto`
-      // steps over it, and naming it explicitly overwrites live code
+      // steps over an installed copy, while a fresh host gets it back
       if (selection.selected.some((entry) => entry.name === PLUGIN_NAME)) {
-        warnings.push(`正在装回备份插件自身（${PLUGIN_NAME}）：当前运行的副本会被替换，装完需重启引擎`)
-      } else if (selection.skipped.some((entry) => entry.name === PLUGIN_NAME)) {
-        warnings.push(`插件 ${PLUGIN_NAME} 是当前备份插件自身，--plugins auto 已跳过；要装回请显式写 --plugins ${PLUGIN_NAME}`)
+        warnings.push(selfInstalled
+          ? '备份插件自身已在本机安装：不加 --force 会因同名跳过；加 --force 才会替换正在运行的副本（装完需重启引擎）'
+          : `正在装回备份插件自身（${PLUGIN_NAME}），装完需重启引擎`)
+      } else if (selection.skipped.some((entry) => entry.self === true)) {
+        warnings.push(`插件 ${PLUGIN_NAME} 已在本机安装，--plugins auto 已跳过；要覆盖或升级请显式写 --plugins ${PLUGIN_NAME} --force`)
       }
       pluginSkipped = selection.skipped
       const currentDsh = options['dsh-version'] !== undefined ? String(options['dsh-version']) : dshVersion()

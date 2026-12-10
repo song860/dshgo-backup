@@ -22,9 +22,10 @@
   （`dsh plugin allow-version <pkg>@<ver> --dsh-version <当前> --accept-risk`）再 add。
   范围解析不了或本机版本未知时不做预判，交给 `dsh plugin add` 自己拒绝（S2）。
   新增 `--dsh-version <版本>` 可显式指定比对用的版本（检测不到引擎版本时有用）。
-- `auto` 会跳过**当前备份插件自身**（行内写「当前备份插件自身，auto 已跳过」），并另起一条警告写明
-  显式入口（`--plugins @song860/dshgo-backup`）：从归档重装正在跑的那个插件通常不是用户想要的；
-  显式写包名仍然可以装，此时警告「当前运行的副本会被替换，装完需重启引擎」。
+- `auto` 只在**本机已安装**备份插件自身时跳过（profile 已登记，或 `dsh-go/plugins/<safeName>` 已存在）：
+  避免替换正在运行的副本。重装 App 后本机没有它，`auto` 会把它当普通插件装回（换机后不用先手动装插件）；
+  已安装时警告写明 `--plugins @song860/dshgo-backup --force` 才能覆盖/升级；显式点名装回时警告
+  「当前运行的副本会被替换，装完需重启引擎」。
 - npm 安装的插件不进包：按 `name@version` 交给 `dsh plugin add` 联网装（无 integrity 校验，见已知限制）。
 - sidecar 摘要的 `plugins` 从 `{name, version}` 扩展为 `{name, version, safeName, kind, restorable, problem?}`：
   面板要在动手之前就显示「已存在 · 将跳过」。旧 sidecar 没有这些字段时按「可恢复」处理（与 CLI 同规则）。
@@ -34,17 +35,19 @@
   「全部恢复」仍然不含插件。新增任务阶段 `install-plugin`。
 - 输出：`restore` 的文本结果列出每个插件的安装结果与 `.bak` 路径；报告新增 `plugins`（含跳过的条目）；
   任务状态新增 `plugins: {installed, failed, skipped}` 与 `pluginNames`；归档里有插件但本次没装时会写警告。
-- 测试：合成测试 124 → **138 项全过**，`panel-smoke` 通过。新增 14 项：本地插件装回并调用 `dsh plugin add`、
+- 测试：合成测试 124 → **139 项全过**，`panel-smoke` 通过。新增 15 项：本地插件装回并调用 `dsh plugin add`、
   已存在默认跳过（含 `--allow-oversize` 不覆盖）、profile 已登记跳过、不可恢复跳过并 `partial`、
   未知/不可恢复包名退出 3、`--plugins` 默认不装、共享盘归档须先 `import`、`add` 失败回滚
   （package.json/lockfile/node_modules/目标目录）、`--force` 失败时旧目录复原、`dsh` 不在 PATH、
   `engines.dsh` 不匹配与 `--allow-engine` 的 allow-version → add 顺序、npm 插件按版本安装、
-  `engines.dsh` 范围比较与 300 s 超时常量、`auto` 跳过插件自身并给出显式入口（显式点名则安装并警告替换运行副本）。面板 smoke 新增插件入口、确认态、冲突文案与
+  `engines.dsh` 范围比较与 300 s 超时常量、`auto` 在本机未装时装回插件自身、已安装时跳过并提示
+  `--force`（显式点名 + `--force` 覆盖改名）。面板 smoke 新增插件入口、确认态、冲突文案与
   「全部恢复不装插件」的断言。
 - 真机数据（2026-12-10，只读真实 `profiles`/`dsh-go/plugins`/`sessions` 副本 + 临时 `DSH_HOME` + PATH 上的
   stub `dsh`，未写 `/sdcard`、未动真实 profile）：`--with plugins` 0.34 s / 2 插件 / 27 文件；
   `restore --plugins auto` → `local-agentmemory` 装回、`diff -r` 与真实源码一致、
-  `dsh` 调用正是 `plugin --profile web add <目标>`、自身按「已在运行」跳过；再恢复一次 → 跳过并提示已存在；
+  `dsh` 调用正是 `plugin --profile web add <目标>`、自身按旧规则「已在运行」跳过（最终规则改为按安装状态，
+  合成测试覆盖）；再恢复一次 → 跳过并提示已存在；
   `--force` → 旧目录改名为 `local-agentmemory.bak-20261210-184900`；`add` 失败 →
   profile 的 `package.json` 与 `pnpm-lock.yaml` sha256 与恢复前一致、`node_modules` 链接与目标目录清除、
   任务 `partial`；`--force` + 失败 → 旧目录 `OLD.md` 内容原样回位。含 198 个真实会话的整包

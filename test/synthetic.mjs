@@ -2631,12 +2631,32 @@ test('an unrestorable plugin is skipped with a reason and marks the task partial
   assert.equal(latestStatus(backupLayout(home)).state, 'partial')
 })
 
-test('--plugins auto steps over the backup plugin itself, and says how to install it', () => {
-  const { home, name, exp } = pluginArchiveFixture({
-    tag: 'self',
+test('--plugins auto puts the backup plugin back on a host that does not have it', () => {
+  const { home, name } = pluginArchiveFixture({
+    tag: 'self-fresh',
     plugin: { name: '@song860/dshgo-backup', version: '0.1.23' },
   })
-  assert.equal(exp.result.plugins[0].name, '@song860/dshgo-backup')
+  const stub = stubDsh()
+
+  const res = cli(['restore', name, '--plugins', 'auto', '--session', 'none', '--settings', 'none'], home, stub.env)
+  const row = res.result.report.plugins[0]
+  assert.equal(row.name, '@song860/dshgo-backup')
+  assert.equal(row.action, 'installed', 'a fresh host gets its panel back')
+  assert.equal(stub.calls().length, 1)
+  assert.ok(
+    res.result.report.warnings.some((line) => line.includes('正在装回备份插件自身')),
+    'the report says the running plugin is being installed',
+  )
+})
+
+test('--plugins auto steps over an installed copy of the backup plugin', () => {
+  const { home, name } = pluginArchiveFixture({
+    tag: 'self-installed',
+    plugin: { name: '@song860/dshgo-backup', version: '0.1.23' },
+  })
+  const target = join(home, 'dsh-go', 'plugins', 'song860-dshgo-backup')
+  mkdirSync(target, { recursive: true })
+  writeFileSync(join(target, 'OLD.md'), 'old\n')
   const stub = stubDsh()
 
   const res = cli(['restore', name, '--plugins', 'auto', '--session', 'none', '--settings', 'none'], home, stub.env)
@@ -2644,20 +2664,21 @@ test('--plugins auto steps over the backup plugin itself, and says how to instal
   assert.equal(row.action, 'skipped')
   assert.match(row.reason, /自身/)
   assert.ok(
-    res.result.report.warnings.some((line) => line.includes('--plugins @song860/dshgo-backup')),
-    'the escape hatch is spelled out',
+    res.result.report.warnings.some((line) => line.includes('--force')),
+    'the skip names the way to override or upgrade',
   )
-  assert.equal(stub.calls().length, 0, 'auto does not replace the running copy')
+  assert.equal(stub.calls().length, 0, 'auto never replaces the running copy')
 
-  // naming it explicitly is an explicit ask: it installs, and the report warns
-  // that the live copy is being replaced
-  const explicit = cli(
-    ['restore', name, '--plugins', '@song860/dshgo-backup', '--session', 'none', '--settings', 'none'],
+  // an explicit ask plus --force replaces the old directory (this is also the
+  // offline way to move from the published 0.1.x bundle to a newer archive)
+  const forced = cli(
+    ['restore', name, '--plugins', '@song860/dshgo-backup', '--session', 'none', '--settings', 'none', '--force'],
     home,
     stub.env,
   )
-  assert.equal(explicit.result.report.plugins[0].action, 'installed')
-  assert.ok(explicit.result.report.warnings.some((line) => line.includes('当前运行的副本会被替换')))
+  const forcedRow = forced.result.report.plugins[0]
+  assert.equal(forcedRow.action, 'installed')
+  assert.ok(existsSync(join(forcedRow.backupPath, 'OLD.md')), 'the previous copy is kept as .bak')
   assert.equal(stub.calls().length, 1)
 })
 
