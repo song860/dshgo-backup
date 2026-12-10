@@ -2,7 +2,8 @@
 // Synthetic end-to-end checks for the backup CLI. Never touches the real DSH_HOME.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -93,6 +94,53 @@ function runtimeCopy() {
   cpSync(join(SOURCE_PLUGIN, 'lib', 'core'), join(runtime, 'lib', 'core'), { recursive: true })
   copyFileSync(join(SOURCE_PLUGIN, 'package.json'), join(runtime, 'package.json'))
   return runtime
+}
+
+const PLUGIN_NAME = JSON.parse(readFileSync(join(SOURCE_PLUGIN, 'package.json'), 'utf8')).name
+
+/** A minimal native plugin package: enough for looksLikePlugin() and a publish. */
+function fakePluginSource(dir, version) {
+  const pkg = JSON.parse(readFileSync(join(SOURCE_PLUGIN, 'package.json'), 'utf8'))
+  const { dependencies, devDependencies, ...rest } = pkg
+  mkdirSync(join(dir, 'lib'), { recursive: true })
+  mkdirSync(join(dir, 'bin'), { recursive: true })
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ ...rest, version }, null, 2))
+  writeFileSync(join(dir, 'lib', 'index.js'), `export const name = ${JSON.stringify(PLUGIN_NAME)}\nexport function apply() {}\n`)
+  writeFileSync(join(dir, 'cordis.patch.yml'), 'patch: "1.0.0"\n')
+  writeFileSync(join(dir, 'README.md'), '# fake plugin\n')
+  writeFileSync(join(dir, 'bin', 'fake.mjs'), '')
+  return dir
+}
+
+/**
+ * Register a link: install the way `dsh plugin add <dir>` does: a dependency in
+ * profiles/<profile>/package.json plus (usually) a node_modules symlink.
+ */
+function writeProfile(home, name, { source, symlink = true }) {
+  const profile = join(home, 'profiles', 'web')
+  mkdirSync(profile, { recursive: true })
+  writeFileSync(join(profile, 'package.json'), JSON.stringify({
+    name: 'dsh-profile-web',
+    private: true,
+    dsh: { profile: { bundles: [name] } },
+    dependencies: { [name]: `link:${source}` },
+  }, null, 2))
+  if (symlink) {
+    const link = join(profile, 'node_modules', ...name.split('/'))
+    mkdirSync(dirname(link), { recursive: true })
+    symlinkSync(source, link, 'dir')
+  }
+  return profile
+}
+
+function walkFiles(dir, prefix = '') {
+  const out = []
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const rel = prefix === '' ? entry.name : `${prefix}/${entry.name}`
+    if (entry.isDirectory()) out.push(...walkFiles(join(dir, entry.name), rel))
+    else out.push(rel)
+  }
+  return out
 }
 
 function listRestored(home) {
@@ -386,7 +434,8 @@ test('export mirrors the archive to shared storage', () => {
 test('export publishes the plugin package itself', () => {
   const res = cli(['export'], SRC)
   const dir = join(process.env.DSHGO_PERSISTENT_DIR, 'plugin')
-  assert.equal(res.result.pluginBundle, dir, 'pluginBundle path mismatch')
+  assert.equal(res.result.pluginBundle.path, dir, 'pluginBundle path mismatch')
+  assert.match(res.result.pluginBundle.sha256, /^[0-9a-f]{64}$/)
   for (const name of ['package.json', 'cordis.patch.yml', 'README.md', 'lib/index.js', 'lib/core/paths.mjs', 'bin/dshgo-backup.mjs']) {
     assert.ok(existsSync(join(dir, name)), `published copy is missing ${name}`)
   }
@@ -426,9 +475,9 @@ test('plugin package is published even when the CLI runs from a runtime copy', (
     env: { ...process.env, DSHGO_PERSISTENT_DIR: process.env.DSHGO_PERSISTENT_DIR },
   })
   const res = JSON.parse(out)
-  assert.equal(res.result.pluginBundle, join(process.env.DSHGO_PERSISTENT_DIR, 'plugin'))
+  assert.equal(res.result.pluginBundle.path, join(process.env.DSHGO_PERSISTENT_DIR, 'plugin'))
   // lib/index.js can only come from the installed plugin, not from the runtime copy
-  assert.ok(existsSync(join(res.result.pluginBundle, 'lib', 'index.js')))
+  assert.ok(existsSync(join(res.result.pluginBundle.path, 'lib', 'index.js')))
 })
 
 test('a missing plugin source leaves the published bundle untouched', () => {
@@ -446,6 +495,67 @@ test('a missing plugin source leaves the published bundle untouched', () => {
   const res = JSON.parse(out)
   assert.equal(res.result.pluginBundle, null)
   assert.equal(readFileSync(join(dir, 'package.json'), 'utf8'), before, 'existing bundle must survive')
+})
+
+test('a link-installed plugin is found through the profile', () => {
+  // the real install is a link: profiles/<profile>/package.json + a node_modules
+  // symlink to the source dir, with nothing under dsh-go/plugins/<name>
+  const home = join(ROOT, 'profile-home')
+  const src = fakePluginSource(join(ROOT, 'profile-plugin-src'), '1.2.3')
+  writeProfile(home, PLUGIN_NAME, { source: src })
+  writeSession(home, { id: 'session-profile', cwd: CWD, events: events(2, 'p') })
+
+  const out = execFileSync(process.execPath, [join(runtimeCopy(), 'bin', 'dshgo-backup.mjs'), 'export', '--dsh-home', home, '--json'], {
+    encoding: 'utf8',
+    env: { ...process.env, DSHGO_PERSISTENT_DIR: process.env.DSHGO_PERSISTENT_DIR },
+  })
+  const res = JSON.parse(out)
+  assert.equal(res.result.warnings.some((warning) => warning.includes('插件包未能发布')), false, 'profile link install was not found')
+  const dir = join(process.env.DSHGO_PERSISTENT_DIR, 'plugin')
+  assert.equal(JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).version, '1.2.3')
+  assert.ok(existsSync(join(dir, 'lib', 'index.js')), 'published copy lost lib/index.js')
+})
+
+test('a link: dependency resolves even when node_modules is gone', () => {
+  // pnpm can leave the symlink missing (or point at a deleted dir); the
+  // dependency spec is still enough to find the source
+  const home = join(ROOT, 'profile-deps-home')
+  const src = fakePluginSource(join(ROOT, 'profile-deps-src'), '2.0.0')
+  writeProfile(home, PLUGIN_NAME, { source: src, symlink: false })
+  writeSession(home, { id: 'session-deps', cwd: CWD, events: events(2, 'd') })
+
+  const out = execFileSync(process.execPath, [join(runtimeCopy(), 'bin', 'dshgo-backup.mjs'), 'export', '--dsh-home', home, '--json'], {
+    encoding: 'utf8',
+    env: { ...process.env, DSHGO_PERSISTENT_DIR: process.env.DSHGO_PERSISTENT_DIR },
+  })
+  const res = JSON.parse(out)
+  assert.equal(res.result.warnings.some((warning) => warning.includes('插件包未能发布')), false, 'link: dependency was not followed')
+  const dir = join(process.env.DSHGO_PERSISTENT_DIR, 'plugin')
+  assert.equal(JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).version, '2.0.0')
+})
+
+test('the published bundle sha256 comes from the private copy', () => {
+  const res = cli(['export'], SRC)
+  const bundle = res.result.pluginBundle
+  assert.ok(bundle, 'pluginBundle missing')
+  assert.match(bundle.sha256, /^[0-9a-f]{64}$/)
+  const privateDir = join(SRC, 'dsh-go-backup', 'plugin')
+  const meta = JSON.parse(readFileSync(join(SRC, 'dsh-go-backup', 'plugin.json'), 'utf8'))
+  assert.equal(meta.sha256, bundle.sha256, 'report and private metadata disagree')
+  assert.deepEqual(walkFiles(privateDir).sort(), meta.files.map((file) => file.path).sort(), 'metadata does not cover the private copy')
+  for (const file of meta.files) {
+    const sha = createHash('sha256').update(readFileSync(join(privateDir, file.path))).digest('hex')
+    assert.equal(sha, file.sha256, `digest mismatch for ${file.path}`)
+  }
+
+  // the shared sidecar is advisory: tampering with it (and with the shared copy)
+  // must not change what the next publish reports, because the private copy is
+  // rebuilt from the profile source, never read back from shared storage
+  writeFileSync(join(process.env.DSHGO_PERSISTENT_DIR, 'plugin.json'), JSON.stringify({ sha256: '0'.repeat(64) }))
+  writeFileSync(join(bundle.path, 'package.json'), '{"name":"tampered","version":"0.0.0"}')
+  const again = cli(['export'], SRC)
+  assert.equal(again.result.pluginBundle.sha256, bundle.sha256)
+  assert.equal(JSON.parse(readFileSync(join(bundle.path, 'package.json'), 'utf8')).name, PLUGIN_NAME)
 })
 
 test('archive survives losing the private dir (app reinstall)', () => {
@@ -480,7 +590,7 @@ test('--no-mirror keeps the archive private only', () => {
 await testAsync('the published plugin copy is importable (reinstall-ready)', async () => {
   const res = cli(['export'], SRC)
   assert.ok(res.result.pluginBundle)
-  const mod = await import(pathToFileURL(join(res.result.pluginBundle, 'lib', 'index.js')).href)
+  const mod = await import(pathToFileURL(join(res.result.pluginBundle.path, 'lib', 'index.js')).href)
   assert.equal(mod.name, '@song860/dshgo-backup')
   assert.equal(typeof mod.apply, 'function')
 })

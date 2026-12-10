@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 // dshgo-backup — session and host-settings backup for dsh-go.
 // Runs with plain Node; never imports engine packages, never restarts anything.
-import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isSafeArchivePath, backupLayout, isoNow, persistentArchivesDir, persistentCliDir, persistentPluginDir, persistentRoot, projectKey, resolveDshHome, sessionDir, timestamp } from '../lib/core/paths.mjs'
 import { decodeLog, detectRootCompression, encodeLog, listSessionFiles, newSessionId, readHeader, supported, logName } from '../lib/core/session.mjs'
 import { createArchive, extractArchive, listEntries, readMember } from '../lib/core/archive.mjs'
 import { assertManifest, createManifest, finalizeManifest, readManifestFile, sha256File } from '../lib/core/manifest.mjs'
+import { bundleDigest, bundleMetadata, copyPluginBundle, looksLikePlugin } from '../lib/core/plugin.mjs'
 import { SETTINGS, SETTING_BY_KEY, exportSettings, rollbackSettings, restoreSettings, settingsForRestore } from '../lib/core/settings.mjs'
 import { acquireLock, createJob, ensureLayout, latestStatus, readStatus, releaseLock, runningStatus, writeStatus } from '../lib/core/job.mjs'
 import { addIndexEntry, deleteArchive, findRestore, listReports, loadIndex, loadLedger, mergedArchives, pruneStores, rebuildIndex, removeLedgerEntry, sidecarPathFor, upsertLedgerEntry, writeJson, writeReport, readJson } from '../lib/core/report.mjs'
@@ -386,9 +387,9 @@ async function cmdExport({ options }) {
         rmSync(archivePath, { force: true })
         rmSync(sidecarPathFor(archivePath), { force: true })
       }
-      pluginBundle = publishPluginBundle(dshHome)
+      pluginBundle = await publishPluginBundle(dshHome)
       if (pluginBundle === null) warnings.push('插件包未能发布到共享存储，重装后要手动重建插件')
-      if (publishPortableCli(pluginBundle) === null) warnings.push('命令行副本未能发布到共享存储')
+      if (publishPortableCli(pluginBundle?.path ?? null) === null) warnings.push('命令行副本未能发布到共享存储')
     }
     addIndexEntry(layout, {
       file: name,
@@ -539,9 +540,9 @@ async function cmdExportSession({ options, positional }) {
         rmSync(archivePath, { force: true })
         rmSync(sidecarPathFor(archivePath), { force: true })
       }
-      pluginBundle = publishPluginBundle(dshHome)
+      pluginBundle = await publishPluginBundle(dshHome)
       if (pluginBundle === null) warnings.push('插件包未能发布到共享存储，重装后要手动重建插件')
-      if (publishPortableCli(pluginBundle) === null) warnings.push('命令行副本未能发布到共享存储')
+      if (publishPortableCli(pluginBundle?.path ?? null) === null) warnings.push('命令行副本未能发布到共享存储')
     }
     pruneStores(layout, persistentArchivesDir(), retention(options))
     const result = {
@@ -629,13 +630,39 @@ function publishPortableCli(pluginDir = null) {
   }
 }
 
-/** Everything a reinstall needs; test/ and other dev files are deliberately left out. */
-const PLUGIN_BUNDLE_ENTRIES = ['package.json', 'lib', 'bin', 'cordis.patch.yml', 'README.md', 'LICENSE']
+/** Every profile directory that has a package.json, sorted for a stable order. */
+function profileDirs(dshHome) {
+  const root = join(dshHome, 'profiles')
+  try {
+    return readdirSync(root, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => join(root, entry.name))
+      .sort()
+  } catch {
+    return []
+  }
+}
 
-function looksLikePlugin(dir) {
-  return existsSync(join(dir, 'package.json'))
-    && existsSync(join(dir, 'lib', 'index.js'))
-    && existsSync(join(dir, 'cordis.patch.yml'))
+/**
+ * A link:/file: install leaves only a registration behind: profiles/<name>/
+ * package.json names the source, and node_modules/<name> usually links to it.
+ * Resolve the real directory from there — this is how the real device installs
+ * the plugin (source in a work directory, nothing under dsh-go/plugins/).
+ */
+function findPluginInProfiles(dshHome, name) {
+  if (name === null) return null
+  for (const profileDir of profileDirs(dshHome)) {
+    try {
+      const real = realpathSync(join(profileDir, 'node_modules', name))
+      if (looksLikePlugin(real)) return real
+    } catch { /* not installed here, or the symlink is dangling */ }
+    const spec = readJson(join(profileDir, 'package.json'), null)?.dependencies?.[name]
+    if (typeof spec !== 'string') continue
+    if (!spec.startsWith('link:') && !spec.startsWith('file:')) continue
+    const target = resolve(profileDir, spec.slice(spec.indexOf(':') + 1))
+    if (looksLikePlugin(target)) return target
+  }
+  return null
 }
 
 /**
@@ -645,6 +672,8 @@ function looksLikePlugin(dir) {
  */
 function findPluginSource(dshHome) {
   const name = readPluginName()
+  const fromProfile = findPluginInProfiles(dshHome, name)
+  if (fromProfile !== null) return fromProfile
   const pluginsRoot = join(dshHome, 'dsh-go', 'plugins')
   for (const candidate of [resolve(HERE, '..'), name === null ? null : join(pluginsRoot, name)]) {
     if (candidate !== null && looksLikePlugin(candidate)) return candidate
@@ -654,55 +683,87 @@ function findPluginSource(dshHome) {
     if (!entry.isDirectory()) continue
     const dir = join(pluginsRoot, entry.name)
     if (!looksLikePlugin(dir)) continue
-    try {
-      if (JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).name === name) return dir
-    } catch { /* unreadable package.json: not our plugin */ }
+    if (readJson(join(dir, 'package.json'), null)?.name === name) return dir
   }
   return null
 }
 
+/** Swap a finished directory into place; rename(2) keeps the old one until it works. */
+function replaceDir(staged, dest, backup) {
+  if (existsSync(dest)) renameSync(dest, backup)
+  try {
+    renameSync(staged, dest)
+  } catch (error) {
+    if (!existsSync(dest) && existsSync(backup)) renameSync(backup, dest)
+    throw error
+  }
+  rmSync(backup, { recursive: true, force: true })
+}
+
 /**
- * Publish the plugin package itself to shared storage. The archives already
- * survive an uninstall, but without this the panel is gone and the only way back
- * is to rebuild the plugin by hand. Returns the publish dir, or null when the
- * plugin source cannot be found (in that case an existing copy is left alone).
+ * Publish the plugin package itself. The archives already survive an uninstall,
+ * but without this the panel is gone and the only way back is to rebuild the
+ * plugin by hand.
+ *
+ * The source is copied and hashed in the private dir first; the verified copy is
+ * then mirrored to shared storage and re-hashed. Shared storage never feeds back
+ * into the private copy, so a stale or tampered mirror cannot change the report.
+ * Returns { path, sha256, version, files, name }, or null when the source cannot
+ * be found or the publish failed (an existing published copy is left alone).
  */
-function publishPluginBundle(dshHome) {
+async function publishPluginBundle(dshHome) {
   const source = findPluginSource(dshHome)
   if (source === null) return null
+  const layout = backupLayout(dshHome)
   const dest = persistentPluginDir()
   const parent = dirname(dest)
   const tag = process.pid.toString(36)
-  const staging = `${dest}.tmp-${tag}`
-  const previous = `${dest}.old-${tag}`
+  const privateStage = join(layout.tmp, `plugin-private-${tag}`)
+  const privateBackup = `${layout.plugin}.old-${tag}`
+  const sharedStage = `${dest}.tmp-${tag}`
+  const sharedBackup = `${dest}.old-${tag}`
+  let privateReady = false
   try {
+    mkdirSync(layout.tmp, { recursive: true })
+    rmSync(privateStage, { recursive: true, force: true })
+    mkdirSync(privateStage, { recursive: true })
+    copyPluginBundle(source, privateStage)
+    if (!existsSync(join(privateStage, 'package.json'))) throw new Error('插件包缺少 package.json')
+    const pkg = readJson(join(privateStage, 'package.json'), null)
+    if (pkg === null || typeof pkg.name !== 'string') throw new Error('插件包缺少包名')
+    const digest = await bundleDigest(privateStage)
+
+    replaceDir(privateStage, layout.plugin, privateBackup)
+    privateReady = true
+    writeJson(layout.pluginMeta, bundleMetadata(pkg, digest, isoNow()))
+
     mkdirSync(parent, { recursive: true })
     for (const entry of readdirSync(parent, { withFileTypes: true })) {
       if (entry.name.startsWith('plugin.tmp-') || entry.name.startsWith('plugin.old-')) {
         rmSync(join(parent, entry.name), { recursive: true, force: true })
       }
     }
-    mkdirSync(staging, { recursive: true })
-    for (const name of PLUGIN_BUNDLE_ENTRIES) {
-      const from = join(source, name)
-      if (!existsSync(from)) continue
-      cpSync(from, join(staging, name), { recursive: true })
-    }
-    if (!existsSync(join(staging, 'package.json'))) throw new Error('插件包缺少 package.json')
-    rmSync(join(staging, 'test'), { recursive: true, force: true })
-    try {
-      if (existsSync(dest)) renameSync(dest, previous)
-      renameSync(staging, dest)
-    } catch (error) {
-      if (!existsSync(dest) && existsSync(previous)) renameSync(previous, dest)
-      throw error
-    }
-    rmSync(previous, { recursive: true, force: true })
-    return dest
+    rmSync(sharedStage, { recursive: true, force: true })
+    cpSync(layout.plugin, sharedStage, { recursive: true })
+    const mirrored = await bundleDigest(sharedStage)
+    if (mirrored.sha256 !== digest.sha256) throw new Error('共享存储副本校验失败')
+    replaceDir(sharedStage, dest, sharedBackup)
+    writeJson(join(persistentRoot(), 'plugin.json'), {
+      ...bundleMetadata(pkg, digest, isoNow()),
+      files: digest.files.length,
+    })
+    return { path: dest, sha256: digest.sha256, version: pkg.version ?? null, files: digest.files.length, name: pkg.name }
   } catch {
-    try { rmSync(staging, { recursive: true, force: true }) } catch { /* ignore */ }
+    if (!privateReady) rmSync(privateStage, { recursive: true, force: true })
+    rmSync(sharedStage, { recursive: true, force: true })
     return null
   }
+}
+
+function publishedPluginInfo(layout) {
+  if (!existsSync(persistentPluginDir())) return null
+  const meta = readJson(layout.pluginMeta, null)
+  return { path: persistentPluginDir(), sha256: meta?.sha256 ?? null, version: meta?.packageVersion ?? null }
 }
 
 function recoveryNote(pluginDir) {
@@ -888,9 +949,9 @@ async function cmdSync({ options }) {
     rmSync(sidecarPathFor(item.source), { force: true })
   }
   const pruned = pruneStores(layout, persistentArchivesDir(), retention(options)).removed
-  const plugin = publishPluginBundle(dshHome)
+  const plugin = await publishPluginBundle(dshHome)
   if (plugin === null) warnings.push('插件包未能发布到共享存储，重装后要手动重建插件')
-  const cli = publishPortableCli(plugin)
+  const cli = publishPortableCli(plugin?.path ?? null)
   return { ok: true, result: { mirrored, kept, skipped, pruned, cli, plugin, warnings, dir: persistentArchivesDir() } }
 }
 
@@ -1186,7 +1247,7 @@ async function cmdInfo({ options }) {
       archives: index.archives.length,
       settingsExport: SETTINGS.filter((entry) => entry.defaultExport).map((entry) => entry.key),
       settingsRestore: SETTINGS.filter((entry) => entry.defaultRestore).map((entry) => entry.key),
-      pluginBundle: existsSync(persistentPluginDir()) ? persistentPluginDir() : null,
+      pluginBundle: publishedPluginInfo(layout),
       paths: layout,
     },
   }
@@ -1201,7 +1262,7 @@ function printHuman(command, result) {
     if (value.settings?.length) console.log(`  设置：${value.settings.join('、')}`)
     else console.log('  设置：未包含')
     if (value.persistentPath) console.log(`  已同步到：${value.persistentPath}`)
-    if (value.pluginBundle) console.log(`  插件包：${value.pluginBundle}`)
+    if (value.pluginBundle) console.log(`  插件包：${value.pluginBundle.path}（sha256 ${String(value.pluginBundle.sha256).slice(0, 12)}）`)
     if (value.exportedTo && value.exportedTo !== value.persistentPath) console.log(`  已复制到：${value.exportedTo}`)
     if (value.skipped?.length) console.log(`  跳过：${value.skipped.length} 项`)
     for (const warning of value.warnings ?? []) console.log(`  ⚠ ${warning}`)
@@ -1249,7 +1310,7 @@ function printHuman(command, result) {
   if (command === 'sync') {
     console.log(`已同步 ${value.mirrored.length} 份到 ${value.dir}`)
     if (value.cli) console.log(`命令行副本：${value.cli}`)
-    if (value.plugin) console.log(`插件包副本：${value.plugin}`)
+    if (value.plugin) console.log(`插件包副本：${value.plugin.path}（sha256 ${String(value.plugin.sha256).slice(0, 12)}）`)
     return
   }
   if (command === 'info') {

@@ -86,13 +86,14 @@ node bin/dshgo-backup.mjs export --settings none
 
 ## 备份在哪
 
-一次导出会写三处（前两处是数据，第三处让重装后还能把面板装回来）：
+一次导出会写四处（两处在私有目录、两处在共享存储）：
 
 | 位置 | 用途 | 卸载重装 App 后 |
 |---|---|---|
 | `$DSH_HOME/dsh-go-backup/archives/` | 私有工作区，快、原子写 | **会消失** |
+| `$DSH_HOME/dsh-go-backup/plugin/` | 插件包私有副本，`plugin.json` 记每文件 sha256 | **会消失** |
 | `<共享存储>/backups/` | 归档本体 | **保留** |
-| `<共享存储>/plugin/` | 插件包副本 | **保留** |
+| `<共享存储>/plugin/` | 插件包镜像（旁边 `plugin.json` 只存摘要） | **保留** |
 
 共享存储默认按平台决定，可用 `DSHGO_PERSISTENT_DIR` 覆盖：
 
@@ -106,13 +107,19 @@ node bin/dshgo-backup.mjs export --settings none
 
 ```
 <共享存储>/
-  backups/   dshgo-backup-*.tar + .json
-  cli/       bin/ lib/ package.json 恢复说明.txt
-  plugin/    package.json lib/ bin/ cordis.patch.yml README.md
+  backups/    dshgo-backup-*.tar + .json
+  cli/        bin/ lib/ package.json 恢复说明.txt
+  plugin/     package.json lib/ bin/ cordis.patch.yml README.md
+  plugin.json 插件包摘要（sha256、版本、文件数）
 ```
 
 每次导出（整机 / 单会话 / `sync`）成功后都会重写 `cli/`、`plugin/` 和 `恢复说明.txt`，
 `plugin/` 只含运行需要的文件，**不含 `test/`**。加 `--no-mirror` 时这三样都不更新。
+
+插件包不是直接复制到共享存储的：先在私有目录打包、算 sha256，校验通过后才镜像过去并再算一次；
+共享存储上的副本和 `plugin.json` 只是镜像，下次发布仍从 profile 登记的源码重建，
+所以共享盘上的文件被改坏也不会污染报告或私有副本。`export --json` 的
+`pluginBundle` 会给出 `{path, sha256, version, files}`。
 
 **保留份数**：整机备份最近 2 份、单会话导出最近 5 份；每个归档只存一份（在共享存储）。
 `--keep-full 3` / `--keep-session 10` 可调。

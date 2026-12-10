@@ -1,5 +1,14 @@
 # 变更记录
 
+## 0.1.16 — 2026-12-10
+
+- 修复：`link:` 安装的插件每次导出都告警「插件包未能发布到共享存储」。插件源码改为按 profile
+  登记解析（`profiles/*/node_modules/<包名>` 的 realpath；软链缺失时回退到 `dependencies` 里的
+  `link:` / `file:` 路径），面板运行 `runtime/` 精简副本时也能找到源码。
+- 加固：插件包先打包到私有副本并计算 sha256，校验通过后才镜像到共享存储并再次校验；
+  共享存储上的副本与 `plugin.json` 只是镜像，不作为校验来源。导出结果新增 `pluginBundle.sha256`。
+- `info` 的 `pluginBundle` 从路径改为 `{path, sha256, version}`；`export` 的 `pluginBundle` 同此形态。
+
 ## 0.1.15 — 2026-12-09
 
 - 文档：安装说明补 npm 与 GitHub Release 两条通道，修正「没有发布到 npm」的旧说法；
