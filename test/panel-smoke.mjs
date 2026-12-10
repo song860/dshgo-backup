@@ -584,6 +584,21 @@ assert.ok(budgetJson.includes('只列出前 20'), 'the hint points the rest at t
 assert.equal(rowsOf(panelView()).filter((item) => String(item.title ?? '').includes('dshgo-missing-ws-')).length, 20)
 registered.panels.backup.actions.closeWorkspaces()
 
+// the CLI skips a workspace nested inside another; the preview must say so
+// rather than promise a landing path the restore will never write
+const nestedSidecar = sidecarIn(wsExport.result.name)
+nestedSidecar.workspaces = [
+  { key: 'w2', originalPath: WS, files: 9, bytes: 2048 },
+  { key: 'w1', originalPath: join(WS, 'nested'), files: 2, bytes: 1024 },
+]
+writeFileSync(join(process.env.DSHGO_PERSISTENT_DIR, 'backups', `${String(wsExport.result.name).replace(/\.tar$/, '')}.json`), JSON.stringify(nestedSidecar))
+registered.panels.backup.actions.openWorkspaces()
+const nestedJson = JSON.stringify(panelView())
+assert.ok(nestedJson.includes('包含在'), 'a nested workspace is marked as skipped')
+assert.ok(nestedJson.includes('--workspace w1'), 'the skipped row says how to restore it alone')
+assert.equal(nestedJson.includes('nested-restored'), false, 'a skipped row promises no landing path')
+registered.panels.backup.actions.closeWorkspaces()
+
 // a restarted engine reloads the last scope from disk, in canonical order
 writeFileSync(prefsFile, JSON.stringify({ backupRange: ['plugins', 'workspace'] }))
 const registered2 = { panels: {}, handlers: {} }
@@ -620,6 +635,38 @@ const privateView = JSON.stringify(panelView())
 assert.ok(privateView.includes('只在私有目录'), 'a private-only archive is called out')
 assert.ok(privateView.includes('卸载 App 会一起丢失'), 'the callout says what is at stake')
 rmSync(join(HOME, 'dsh-go-backup', 'jobs', privateOnlyJob), { recursive: true, force: true })
+
+// a finished restore has to say where it landed: the app's workspace list is
+// a separate registry and nothing gets added to it automatically
+const restoreJob = '20991231-235958-restore-landed'
+const landedWs = join(tmpdir(), `dshgo-landed-ws-${process.pid}`)
+mkdirSync(join(HOME, 'dsh-go-backup', 'jobs', restoreJob), { recursive: true })
+writeFileSync(join(HOME, 'dsh-go-backup', 'jobs', restoreJob, 'status.json'), JSON.stringify({
+  id: restoreJob,
+  kind: 'restore',
+  label: '恢复工作区',
+  state: 'done',
+  phase: 'done',
+  progress: 100,
+  startedAt: '2099-12-31T23:59:58.000Z',
+  updatedAt: '2099-12-31T23:59:58.000Z',
+  pid: 1,
+  result: {
+    restored: 0,
+    workspacePaths: [landedWs],
+    workspaces: { restored: 1, failed: 0, skipped: 1 },
+    needRestart: ['工作区未单独恢复：/root/workspace/dshgo-backup（已包含在工作区 w2）'],
+  },
+  error: null,
+}))
+const landedJson = JSON.stringify(panelView())
+assert.ok(landedJson.includes(landedWs), 'the panel names the directory the restore wrote')
+assert.ok(landedJson.includes('添加工作区'), 'the panel says the app list needs a manual add')
+const copiedRow = registered.panels.backup.actions.copyPath({}, { value: { path: landedWs } })
+assert.equal(copiedRow.copy, landedWs, 'tapping the row copies the path')
+assert.equal(copiedRow.toast, '路径已复制')
+assert.equal(registered.panels.backup.actions.copyPath({}, {}).toast, '没有可复制的路径')
+rmSync(join(HOME, 'dsh-go-backup', 'jobs', restoreJob), { recursive: true, force: true })
 
 rmSync(stubDir, { recursive: true, force: true })
 rmSync(pluginSrc, { recursive: true, force: true })

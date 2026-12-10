@@ -229,7 +229,8 @@ node bin/dshgo-backup.mjs restore <归档> --workspace w1,w2                    
 （原路径为空/有内容/不可写都会写明），可以打开「原路径为空时直接恢复进去」（`--workspace-in-place`），
 或被占用的目标连点两次开启覆盖（`--workspace-overwrite`）；最后点「恢复工作区」再确认一次。
 恢复出来的目录要在 App 里「添加工作区」才会出现在列表；更细的控制（`--workspace-map`、
-`--workspace-dir`、只恢复某个 key）仍在命令行。
+`--workspace-dir`、只恢复某个 key）仍在命令行。面板不写 App 的 workspace 注册表，
+所以恢复完成后主界面会把落地的目录逐条列出来（点一行复制路径），照着去「添加工作区」即可。
 
 ## 备份在哪
 
