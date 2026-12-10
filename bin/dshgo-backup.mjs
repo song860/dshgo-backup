@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 // dshgo-backup — session and host-settings backup for dsh-go.
 // Runs with plain Node; never imports engine packages, never restarts anything.
-import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs'
-import { dirname, join, relative, resolve, sep } from 'node:path'
+import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { isSafeArchivePath, backupLayout, isoNow, persistentArchivesDir, persistentCliDir, persistentPluginDir, persistentRoot, projectKey, resolveDshHome, sessionDir, timestamp } from '../lib/core/paths.mjs'
+import { backupLayout, isInside, isoNow, persistentArchivesDir, persistentCliDir, persistentPluginDir, persistentRoot, projectKey, resolveDshHome, sessionDir, timestamp } from '../lib/core/paths.mjs'
 import { decodeLog, detectRootCompression, encodeLog, listSessionFiles, newSessionId, readHeader, supported, logName } from '../lib/core/session.mjs'
-import { createArchive, extractArchive, listEntries, readMember } from '../lib/core/archive.mjs'
-import { assertManifest, createManifest, finalizeManifest, readManifestFile, sha256File } from '../lib/core/manifest.mjs'
+import { archiveRootsFor, createArchive, extractArchive, listEntries, readMember, verifyArchiveShape } from '../lib/core/archive.mjs'
+import { MAX_MANIFEST_BYTES, assertManifest, createManifest, finalizeManifest, readManifestFile, sha256File, summarizeManifest } from '../lib/core/manifest.mjs'
 import { bundleDigest, bundleMetadata, copyPluginBundle, looksLikePlugin } from '../lib/core/plugin.mjs'
 import { SETTINGS, SETTING_BY_KEY, exportSettings, rollbackSettings, restoreSettings, settingsForRestore } from '../lib/core/settings.mjs'
 import { acquireLock, createJob, ensureLayout, latestStatus, readStatus, releaseLock, runningStatus, writeStatus } from '../lib/core/job.mjs'
@@ -77,7 +77,7 @@ class CliError extends Error {
 
 // Any flag not listed here is a typo, not a new feature: the CLI is a write tool,
 // so silently ignoring `--sesion` would restore every session instead of one.
-const BOOLEAN_OPTIONS = new Set(['json', 'force', 'rebuild', 'allow-engine', 'include-no-cwd', 'allow-orphan', 'no-mirror', 'settings-only'])
+const BOOLEAN_OPTIONS = new Set(['json', 'force', 'rebuild', 'allow-engine', 'include-no-cwd', 'allow-orphan', 'no-mirror', 'settings-only', 'recover-shared'])
 const VALUE_OPTIONS = new Set(['dsh-home', 'session', 'settings', 'job', 'out', 'archive', 'keep-full', 'keep-session'])
 
 function parseArgs(argv) {
@@ -161,33 +161,19 @@ function walkFiles(root, dir = root) {
   return out
 }
 
-function verifyArchiveShape(entries) {
-  const manifests = entries.filter((entry) => entry.name === 'manifest.json')
-  if (manifests.length !== 1) throw new CliError('归档必须且只能包含一个 manifest.json', 3)
-  if (manifests[0].directory) throw new CliError('manifest.json 不能是目录', 3)
-  const roots = new Set(['sessions', 'settings', 'plugins'])
-  for (const entry of entries) {
-    if (entry.name === 'manifest.json') continue
-    const allowed = entry.name.startsWith('sessions/')
-      || entry.name.startsWith('settings/')
-      || entry.name.startsWith('plugins/')
-      || (entry.directory === true && roots.has(entry.name))
-    if (!allowed) throw new CliError(`归档包含白名单外的条目：${entry.name}`, 3)
-    if (!isSafeArchivePath(entry.name)) throw new CliError(`归档包含不安全路径：${entry.name}`, 3)
-  }
-}
-
 async function verifyArchive(archivePath, workDir) {
   const full = resolve(archivePath)
   if (!existsSync(full)) throw new CliError(`找不到归档：${full}`, 3)
+  // the sidecar is advisory only (it lives next to the archive it describes);
+  // it can flag a damaged file but a missing one never blocks verification
   const sidecar = readJson(sidecarPathFor(full), null)
   const actualSha = await sha256File(full)
   if (sidecar?.sha256 && sidecar.sha256 !== actualSha) {
     throw new CliError('归档 sha256 与 sidecar 不一致，文件可能已损坏', 3)
   }
   const entries = listEntries(full)
-  verifyArchiveShape(entries)
   const manifestText = readMember(full, 'manifest.json')
+  if (Buffer.byteLength(manifestText) > MAX_MANIFEST_BYTES) throw new CliError('manifest.json 过大', 3)
   let manifest
   try {
     manifest = JSON.parse(manifestText)
@@ -195,6 +181,14 @@ async function verifyArchive(archivePath, workDir) {
     throw new CliError(`manifest.json 无法解析：${error.message}`, 3)
   }
   assertManifest(manifest)
+  // exact member set before a single byte is extracted: a tar can carry members
+  // the manifest never lists, and extraction would otherwise write them
+  verifyArchiveShape(entries, manifest)
+  mkdirSync(workDir, { recursive: true })
+  const free = freeBytes(workDir)
+  if (free !== null && free < manifest.totals.bytes * 1.2) {
+    throw new CliError(`解包空间不足：需要约 ${human(Math.round(manifest.totals.bytes * 1.2))}，可用 ${human(free)}`, 5)
+  }
   const extractionDir = join(workDir, 'extracted')
   extractArchive(full, extractionDir)
   const problems = []
@@ -224,6 +218,14 @@ async function verifyArchive(archivePath, workDir) {
   }
   if (problems.length > 0) throw new CliError(`归档校验失败：\n${problems.slice(0, 10).join('\n')}`, 3)
   return { archivePath: full, sha256: actualSha, manifest, extractionDir, workDir }
+}
+
+/**
+ * The sidecar next to an archive: a summary the panel can read in bulk, plus the
+ * archive hash. The full manifest (with its per-file list) stays inside the tar.
+ */
+function writeSidecar(archivePath, manifest, sha256) {
+  writeJson(sidecarPathFor(archivePath), { ...summarizeManifest(manifest), sha256 })
 }
 
 function retention(options) {
@@ -340,7 +342,7 @@ async function cmdExport({ options }) {
     writeFileSync(join(staging, 'manifest.json'), JSON.stringify(manifest, null, 2))
 
     writeStatus(layout, job.id, { phase: 'archive', progress: 80 })
-    const dirEntries = ['manifest.json', ...(existsSync(join(staging, 'sessions')) ? ['sessions'] : []), ...(existsSync(join(staging, 'settings')) ? ['settings'] : [])]
+    const dirEntries = archiveRootsFor(staging)
     const name = archiveName(layout)
     const archivePath = join(layout.archives, name)
     partPath = `${archivePath}.part`
@@ -353,12 +355,7 @@ async function cmdExport({ options }) {
     renameSync(partPath, archivePath)
     try { chmodSync(archivePath, 0o600) } catch { /* ignore */ }
     const archiveBytes = statSync(archivePath).size
-    writeJson(sidecarPathFor(archivePath), {
-      format: 'dsh-go-backup',
-      formatVersion: 1,
-      sha256: archiveSha,
-      manifest,
-    })
+    writeSidecar(archivePath, manifest, archiveSha)
     let exportedTo = null
     if (options.out) {
       const outDir = resolve(options.out)
@@ -505,11 +502,11 @@ async function cmdExportSession({ options, positional }) {
     const name = archiveName(layout, '-session')
     const archivePath = join(layout.archives, name)
     const partPath = `${archivePath}.part`
-    createArchive(partPath, staging, ['manifest.json', 'sessions'])
+    createArchive(partPath, staging, archiveRootsFor(staging))
     const archiveSha = await sha256File(partPath)
     renameSync(partPath, archivePath)
     try { chmodSync(archivePath, 0o600) } catch { /* ignore */ }
-    writeJson(sidecarPathFor(archivePath), { format: 'dsh-go-backup', formatVersion: 1, sha256: archiveSha, manifest })
+    writeSidecar(archivePath, manifest, archiveSha)
     addIndexEntry(layout, {
       file: name,
       bytes: statSync(archivePath).size,
@@ -577,7 +574,7 @@ async function cmdVerify({ options, positional }) {
   ensureLayout(layout)
   const work = join(layout.tmp, `verify-${Date.now().toString(36)}`)
   try {
-    const result = await verifyArchive(withPrivateArchive(layout, target), work)
+    const result = await verifyArchive(resolveReadableArchive(layout, target), work)
     return {
       ok: true,
       result: {
@@ -595,7 +592,12 @@ async function cmdVerify({ options, positional }) {
   }
 }
 
-function withPrivateArchive(layout, target) {
+/**
+ * Resolve an archive that is only being read (verify): an explicit existing path,
+ * the private dir, or the shared dir. Reading shared storage is fine here; only
+ * a restore has to go through import first.
+ */
+function resolveReadableArchive(layout, target) {
   const resolved = resolve(target)
   if (existsSync(resolved)) return resolved
   for (const dir of [layout.archives, persistentArchivesDir()]) {
@@ -603,6 +605,153 @@ function withPrivateArchive(layout, target) {
     if (existsSync(candidate)) return candidate
   }
   throw new CliError(`找不到归档：${target}`, 3)
+}
+
+/** Names this plugin generates; the private dir only ever holds these. */
+const ARCHIVE_NAME_RE = /^dshgo-backup-\d{8}-\d{6}(-\d+)?(-session)?\.tar$/
+
+/**
+ * Copy an archive from shared storage (or a download directory) into the private
+ * directory, check it, and write our own sidecar.
+ *
+ * Restore only trusts the private copy: an archive and the sidecar beside it can
+ * be replaced together, so the source sidecar is advisory and never copied. The
+ * sha256 reported here is computed from the bytes we just wrote.
+ */
+async function importArchive(layout, sourcePath, { force = false } = {}) {
+  const source = resolve(sourcePath)
+  if (!existsSync(source)) throw new CliError(`找不到归档：${sourcePath}`, 3)
+  if (!lstatSync(source).isFile()) throw new CliError('归档必须是一个普通文件', 3)
+  const name = basename(source)
+  if (!ARCHIVE_NAME_RE.test(name)) {
+    throw new CliError(`不是本插件生成的备份名：${name}（应为 dshgo-backup-YYYYMMDD-HHMMSS.tar）`, 3)
+  }
+  const dest = join(layout.archives, name)
+  if (resolve(dest) === source) {
+    return { name, path: dest, imported: false, alreadyPrivate: true, sha256: await sha256File(dest), bytes: statSync(dest).size }
+  }
+  if (existsSync(dest) && !force) {
+    throw new CliError(`私有目录已有同名归档：${name}（核对后加 --force 覆盖）`, 3)
+  }
+  const part = `${dest}.part`
+  const sidecarPart = `${sidecarPathFor(dest)}.part`
+  try {
+    mkdirSync(layout.archives, { recursive: true, mode: 0o700 })
+    copyFileSync(source, part)
+    const sha256 = await sha256File(part)
+    const entries = listEntries(part)
+    const manifestText = readMember(part, 'manifest.json')
+    if (Buffer.byteLength(manifestText) > MAX_MANIFEST_BYTES) throw new CliError('manifest.json 过大', 3)
+    let manifest
+    try {
+      manifest = JSON.parse(manifestText)
+    } catch (error) {
+      throw new CliError(`manifest.json 无法解析：${error.message}`, 3)
+    }
+    assertManifest(manifest)
+    verifyArchiveShape(entries, manifest)
+    try { chmodSync(part, 0o600) } catch { /* shared storage may ignore modes */ }
+    writeJson(sidecarPart, { ...summarizeManifest(manifest), sha256 })
+    // the archive lands first: a sidecar without its archive is harmless
+    renameSync(part, dest)
+    renameSync(sidecarPart, sidecarPathFor(dest))
+    return {
+      name,
+      path: dest,
+      imported: true,
+      alreadyPrivate: false,
+      sha256,
+      bytes: statSync(dest).size,
+      createdAt: manifest.createdAt,
+      sessions: manifest.sessions.length,
+      settings: manifest.settings.map((entry) => entry.target),
+      totalBytes: manifest.totals.bytes,
+    }
+  } catch (error) {
+    for (const path of [part, sidecarPart]) {
+      try { rmSync(path, { force: true }) } catch { /* ignore */ }
+    }
+    throw error
+  }
+}
+
+function resolveImportSource(target) {
+  const resolved = resolve(target)
+  if (existsSync(resolved)) return resolved
+  const inShared = join(persistentArchivesDir(), target)
+  if (existsSync(inShared)) return inShared
+  throw new CliError(`找不到归档：${target}`, 3)
+}
+
+/**
+ * Pick the archive a restore reads. Only the private directory is trusted: the
+ * shared copy (or a downloads folder) must go through import first, because its
+ * sidecar can be replaced together with it and is therefore no anchor at all.
+ */
+async function resolveRestoreArchive(layout, target, { recoverShared = false } = {}) {
+  const privateDir = resolve(layout.archives)
+  const sharedDir = resolve(persistentArchivesDir())
+  const explicit = resolve(target)
+  let name = null
+  let origin = null
+  if (existsSync(explicit)) {
+    if (isInside(privateDir, explicit)) {
+      name = basename(explicit)
+      origin = 'private'
+    } else if (isInside(sharedDir, explicit)) {
+      name = basename(explicit)
+      origin = 'shared'
+    } else {
+      throw new CliError('restore 只读私有目录：先 import 这个归档（共享存储、下载目录里的文件都一样）', 3)
+    }
+  } else {
+    name = target
+    if (existsSync(join(privateDir, target))) origin = 'private'
+    else if (existsSync(join(sharedDir, target))) origin = 'shared'
+  }
+  if (origin === null) throw new CliError(`找不到归档：${target}`, 3)
+  const privatePath = join(privateDir, name)
+  const sharedPath = join(sharedDir, name)
+  if (recoverShared !== true) {
+    if (origin === 'private') return { path: privatePath, imported: false }
+    throw new CliError(`共享存储里的归档不能直接恢复：先 import ${name}（或加 --recover-shared）`, 3)
+  }
+  // --recover-shared: bring the shared copy in, or prove the private one is the same
+  if (!existsSync(sharedPath)) {
+    if (origin === 'private') return { path: privatePath, imported: false }
+    throw new CliError(`找不到归档：${target}`, 3)
+  }
+  if (existsSync(privatePath)) {
+    if (await sha256File(privatePath) !== await sha256File(sharedPath)) {
+      throw new CliError('私有目录已有同名但内容不同的归档，未覆盖；核对后先 import --force', 3)
+    }
+    return { path: privatePath, imported: false }
+  }
+  const imported = await importArchive(layout, sharedPath, { force: false })
+  return { path: imported.path, imported: true, sha256: imported.sha256 }
+}
+
+async function cmdImport({ options, positional }) {
+  const target = positional[0]
+  if (!target) throw new CliError('用法：import <归档> [--force]')
+  const dshHome = resolveDshHome(options['dsh-home'])
+  const layout = backupLayout(dshHome)
+  ensureLayout(layout)
+  requireNoRunningJob(layout)
+  const result = await importArchive(layout, resolveImportSource(target), { force: options.force === true })
+  // private copies also need an index entry: an archive imported from a download
+  // directory is not visible to `list` otherwise (that only scans shared storage)
+  addIndexEntry(layout, {
+    file: result.name,
+    bytes: result.bytes,
+    sha256: result.sha256,
+    createdAt: result.createdAt,
+    sessions: result.sessions ?? null,
+    settings: result.settings ?? [],
+    totalBytes: result.totalBytes ?? null,
+    location: 'private',
+  })
+  return { ok: true, result }
 }
 
 /**
@@ -797,10 +946,12 @@ function recoveryNote(pluginDir) {
     '二、恢复会话（装不装插件都能做）',
     '--------------------------------',
     `  node "${cliPath}" list`,
+    `  node "${cliPath}" import <归档名>          # 共享盘 → 私有目录，并显示 sha256`,
     `  node "${cliPath}" verify <归档名>`,
     `  node "${cliPath}" restore <归档名> --settings default`,
     '',
     '说明：',
+    '- 恢复只读私有目录：共享存储里的归档要先 import；面板点恢复会自动导入。',
     '- 恢复会生成新会话 id，不覆盖、不删除任何已有对话。',
     '- 恢复是写盘操作；如果 App 会话列表没变化，先重进列表，仍看不到再重启引擎。',
     '- 恢复设置（ui.json / AGENTS.md / 引擎渠道）需要重启 App 或引擎。',
@@ -957,14 +1108,15 @@ async function cmdSync({ options }) {
 
 async function cmdRestore({ options, positional }) {
   const target = positional[0]
-  if (!target) throw new CliError('用法：restore <归档> [--session <id,...|all>] [--settings ui,agents] [--allow-engine] [--force] [--settings-only]')
+  if (!target) throw new CliError('用法：restore <归档> [--session <id,...|all>] [--settings ui,agents] [--allow-engine] [--force] [--settings-only] [--recover-shared]')
   if (!supported()) throw new CliError('当前 Node 不支持 zstd，无法读写会话', 3)
   const dshHome = resolveDshHome(options['dsh-home'])
   const layout = backupLayout(dshHome)
   ensureLayout(layout)
   requireNoRunningJob(layout)
 
-  const archivePath = withPrivateArchive(layout, target)
+  const source = await resolveRestoreArchive(layout, target, { recoverShared: options['recover-shared'] === true })
+  const archivePath = source.path
   const work = join(layout.tmp, `restore-${Date.now().toString(36)}`)
   const job = createJob(layout, { kind: 'restore', label: '恢复备份', id: options.job })
   const restoreId = job.id
@@ -1136,6 +1288,7 @@ async function cmdRestore({ options, positional }) {
       compression: { source: sourceCompression, target: compression, remapped: sourceCompression !== compression },
       rollbackDir,
       warnings: [
+        ...(source.imported ? [`已从共享存储导入私有目录（sha256 ${String(source.sha256).slice(0, 12)}）`] : []),
         ...(written.length > 0 ? ['会话已写入磁盘；App 列表可能需要重新进入或重启引擎才会出现'] : []),
         ...(settingResults.some((entry) => entry.action === 'failed') ? ['部分设置未能恢复，见设置明细'] : []),
         ...(settingResults.some((entry) => entry.action === 'restored' && entry.reload === 'engine') ? ['引擎设置需重启引擎生效'] : []),
@@ -1268,6 +1421,17 @@ function printHuman(command, result) {
     for (const warning of value.warnings ?? []) console.log(`  ⚠ ${warning}`)
     return
   }
+  if (command === 'import') {
+    if (value.imported !== true) {
+      console.log(`已在私有目录：${value.path}`)
+    } else {
+      console.log(`已导入：${value.path}`)
+      console.log(`  会话 ${value.sessions ?? 0} 个  ${human(value.bytes)}`)
+      if (value.settings?.length) console.log(`  设置：${value.settings.join('、')}`)
+    }
+    console.log(`  sha256：${value.sha256}`)
+    return
+  }
   if (command === 'verify') {
     console.log(`校验通过：${value.archive}`)
     console.log(`  会话 ${value.sessions} 个，设置 ${value.settings.length} 项，文件 ${value.files} 个`)
@@ -1339,11 +1503,12 @@ async function main() {
 用法：
   export [--settings default|none|ui,agents] [--out <目录>] [--include-no-cwd] [--json]
   export-session <sessionId> [--out <目录>] [--json]
+  import <归档> [--force] [--json]
   verify <归档> [--json]
   list [--rebuild] [--json]
   sync [--json]
   delete <归档名> [--json]
-  restore <归档> [--session <id,...|all>] [--settings default|none|ui,agents] [--allow-engine] [--force] [--settings-only] [--json]
+  restore <归档> [--session <id,...|all>] [--settings default|none|ui,agents] [--allow-engine] [--force] [--settings-only] [--recover-shared] [--json]
   rollback <restoreId> [--json]
   status [jobId] [--json]
   info [--json]`)
@@ -1355,6 +1520,7 @@ async function main() {
   const handlers = {
     export: cmdExport,
     'export-session': cmdExportSession,
+    import: cmdImport,
     verify: cmdVerify,
     list: cmdList,
     sync: cmdSync,

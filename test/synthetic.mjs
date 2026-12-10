@@ -10,6 +10,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { encodeLog, decodeLog } from '../lib/core/session.mjs'
 import { latestStatus } from '../lib/core/job.mjs'
 import { backupLayout, projectKey, encodeSegment, defaultPersistentRoot, displayPath } from '../lib/core/paths.mjs'
+import { MAX_ENTRIES, archiveRootsFor, verifyArchiveShape } from '../lib/core/archive.mjs'
+import { ALLOWED_PREFIXES, ARCHIVE_ROOTS, isAllowedPath } from '../lib/core/manifest.mjs'
+import { rebuildIndex, scanArchiveDir, sidecarSummary } from '../lib/core/report.mjs'
 
 const CLI = new URL('../bin/dshgo-backup.mjs', import.meta.url).pathname
 const SOURCE_PLUGIN = fileURLToPath(new URL('..', import.meta.url))
@@ -182,12 +185,17 @@ test('info reports sessions and zstd', () => {
   assert.equal(info.result.zstd, true)
 })
 
+// restore only reads the private dir, so the archive these tests restore has to
+// be exported without mirroring (mirroring drops the private copy)
+let archiveName = null
+
 test('export writes an archive and reports sessions', () => {
-  const res = cli(['export'], SRC)
+  const res = cli(['export', '--no-mirror'], SRC)
   assert.equal(res.ok, true)
   assert.equal(res.result.sessions, 4)
   assert.ok(existsSync(res.result.archive))
   assert.deepEqual(res.result.settings.sort(), ['AGENTS.md', 'dsh-go/ui.json'])
+  archiveName = res.result.name
 })
 
 test('--settings none exports sessions only', () => {
@@ -205,8 +213,6 @@ test('export leaves no lifecycle dir, lock or staging', () => {
   assert.equal(existsSync(join(SRC, 'dsh-go-backup', 'jobs', 'lock')), false)
   assert.deepEqual(readdirSync(join(SRC, 'dsh-go-backup', 'tmp')), [])
 })
-
-const archiveName = cli(['list'], SRC).result.archives[0].file
 
 test('verify passes for a healthy archive', () => {
   const res = cli(['verify', archiveName], SRC)
@@ -261,7 +267,7 @@ test('a mistyped flag is rejected instead of restoring everything', () => {
 })
 
 test('tampered archive is rejected by verify', () => {
-  const path = join(process.env.DSHGO_PERSISTENT_DIR, 'backups', archiveName)
+  const path = join(SRC, 'dsh-go-backup', 'archives', archiveName)
   const buffer = readFileSync(path)
   // manifest.json is the first member: 512-byte tar header, then its payload starts
   // at 512. Breaking the leading "{" keeps this independent of the manifest length.
@@ -279,8 +285,13 @@ test('tar with ../ entries is rejected', () => {
   writeFileSync(join(staging, 'manifest.json'), '{}')
   const evilTar = join(ROOT, 'evil.tar')
   execFileSync('tar', ['-cf', evilTar, '--transform', 's|^|../|', '-C', staging, 'manifest.json'])
-  const res = cliFail(['verify', evilTar], SRC)
+  // restore only reads the private dir, so a hostile file has to get in there first
+  const home = freshHome('traversalhome')
+  const name = placeInPrivate(home, evilTar, 'dshgo-backup-20261210-101010.tar')
+  const res = cliFail(['restore', name], home)
   assert.ok(res !== null, 'traversal archive must fail')
+  assert.match(res.error, /不安全路径|不允许的条目/)
+  assert.equal(countSessions(home), 1, 'nothing may be written')
 })
 
 test('rollback removes restored sessions and restores settings', () => {
@@ -295,14 +306,14 @@ test('rollback removes restored sessions and restores settings', () => {
 })
 
 test('single-session export produces a one-session archive', () => {
-  const res = cli(['export-session', 'session-beta'], SRC)
+  const res = cli(['export-session', 'session-beta', '--no-mirror'], SRC)
   assert.equal(res.ok, true)
   const verify = cli(['verify', res.result.name], SRC)
   assert.equal(verify.result.sessions, 1)
 })
 
 test('a single-session archive restores on its own', () => {
-  const exported = cli(['export-session', 'session-beta'], SRC).result
+  const exported = cli(['export-session', 'session-beta', '--no-mirror'], SRC).result
   const res = cli(['restore', exported.name], SRC)
   assert.equal(res.ok, true)
   assert.equal(res.result.report.sessions.length, 1, 'exactly one session must come back')
@@ -313,7 +324,7 @@ test('a single-session archive restores on its own', () => {
 })
 
 test('restore --session writes only the picked session', () => {
-  const archive = cli(['export'], SRC).result.name
+  const archive = cli(['export', '--no-mirror'], SRC).result.name
   const res = cli(['restore', archive, '--session', 'session-alpha'], SRC)
   assert.equal(res.ok, true)
   assert.equal(res.result.report.sessions.length, 1, 'only one session may be written')
@@ -325,14 +336,14 @@ test('restore --session writes only the picked session', () => {
 })
 
 test('--session with an unknown id is rejected', () => {
-  const archive = cli(['export'], SRC).result.name
+  const archive = cli(['export', '--no-mirror'], SRC).result.name
   const res = cliFail(['restore', archive, '--session', 'session-does-not-exist'], SRC)
   assert.ok(res !== null, 'unknown id must fail')
   assert.match(res.error, /归档里没有这些会话/)
 })
 
 test('--session on a subagent without its parent is refused', () => {
-  const archive = cli(['export'], SRC).result.name
+  const archive = cli(['export', '--no-mirror'], SRC).result.name
   const child = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
   const res = cliFail(['restore', archive, '--session', child], SRC)
   assert.ok(res !== null, 'orphan pick must fail')
@@ -340,7 +351,7 @@ test('--session on a subagent without its parent is refused', () => {
 })
 
 test('--session with parent and child keeps the parent link', () => {
-  const archive = cli(['export'], SRC).result.name
+  const archive = cli(['export', '--no-mirror'], SRC).result.name
   const child = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
   const res = cli(['restore', archive, '--session', `session-alpha,${child}`], SRC)
   assert.equal(res.ok, true)
@@ -359,15 +370,16 @@ test('export records the title and time used by the picker', () => {
   mkdirSync(cacheDir, { recursive: true })
   writeFileSync(join(cacheDir, 'session-titled.json'), JSON.stringify({ record: { rows: { title: { val: '  备份方案讨论  ' } } } }))
 
-  const res = cli(['export'], home)
+  const res = cli(['export', '--no-mirror'], home)
   const sidecar = JSON.parse(readFileSync(res.result.archive.replace(/\.tar$/, '.json'), 'utf8'))
-  const byId = new Map(sidecar.manifest.sessions.map((item) => [item.originalId, item]))
+  const byId = new Map(sidecar.sessions.map((item) => [item.originalId, item]))
   assert.equal(byId.get('session-titled').title, '备份方案讨论', 'title comes from the projection cache, trimmed')
   assert.equal(byId.get('session-untitled').title, null, 'no cache entry means no title')
   assert.equal(typeof byId.get('session-titled').createdAt, 'number', 'createdAt is recorded')
   assert.equal(byId.get('session-titled').createdAt, titled.header.createdAt)
-  // no projection cache must never be backed up
-  assert.equal(sidecar.manifest.files.some((file) => file.path.includes('session_projcache')), false)
+  // the sidecar is a summary now; the per-file list only exists inside the tar
+  assert.equal(sidecar.files, undefined)
+  assert.equal(sidecar.manifest, undefined)
 })
 
 test('shared storage default follows the platform', () => {
@@ -453,6 +465,9 @@ test('recovery note documents the reinstall steps', () => {
   assert.match(note, /dsh plugin --profile web add/)
   assert.match(note, /cp -r "\/.*plugin" "\$DSH_HOME\/dsh-go\/plugins\/dshgo-backup"/)
   assert.match(note, /重启引擎/)
+  // restore only reads the private dir, so the note must say how to get there
+  assert.match(note, /import <归档名>/)
+  assert.match(note, /恢复只读私有目录/)
 })
 
 test('plugin package is published even when the CLI runs from a runtime copy', () => {
@@ -572,6 +587,13 @@ test('archive survives losing the private dir (app reinstall)', () => {
   const listed = cli(['list'], fresh)
   assert.ok(listed.result.archives.some((entry) => entry.file === name), 'reinstall cannot see the archive')
 
+  // shared storage is not a trusted restore source any more: it must be imported
+  const refused = cliFail(['restore', name, '--force'], fresh)
+  assert.ok(refused !== null, 'restore must not read the shared copy directly')
+  assert.match(refused.error, /import/)
+  const imported = cli(['import', name], fresh)
+  assert.equal(imported.result.imported, true)
+
   const restored = cli(['restore', name, '--force'], fresh)
   assert.equal(restored.ok, true)
   assert.ok(restored.result.report.sessions.length > 0)
@@ -633,6 +655,34 @@ function freshHome(name) {
   return home
 }
 
+function privateArchives(home) {
+  return join(home, 'dsh-go-backup', 'archives')
+}
+
+/** Put a (possibly hostile) archive where restore will look for it. */
+function placeInPrivate(home, sourceTar, name) {
+  mkdirSync(privateArchives(home), { recursive: true })
+  copyFileSync(sourceTar, join(privateArchives(home), name))
+  return name
+}
+
+let repackCount = 0
+
+/**
+ * Rebuild a healthy archive with extra members: only the member set differs, so
+ * a rejection is about the shape check and not about a broken manifest.
+ */
+function repackArchive(sourceArchive, mutate) {
+  const dir = join(ROOT, `repack-${++repackCount}`)
+  rmSync(dir, { recursive: true, force: true })
+  mkdirSync(dir, { recursive: true })
+  execFileSync('tar', ['-xf', sourceArchive, '-C', dir])
+  mutate(dir)
+  const path = join(ROOT, `repacked-${repackCount}.tar`)
+  execFileSync('tar', ['-cf', path, '-C', dir, ...readdirSync(dir)])
+  return path
+}
+
 test('sync never overwrites a shared archive it cannot verify', () => {
   const home = freshHome('synchome')
   const exp = cli(['export', '--settings', 'none'], home)
@@ -666,8 +716,8 @@ test('single-session manifest counts its file in totals', () => {
   const home = freshHome('totalshome')
   const exp = cli(['export-session', 'session-totalshome', '--no-mirror'], home)
   const sidecar = JSON.parse(readFileSync(exp.result.archive.replace(/\.tar$/, '.json'), 'utf8'))
-  assert.equal(sidecar.manifest.totals.files, 1)
-  assert.ok(sidecar.manifest.totals.bytes > 0)
+  assert.equal(sidecar.totals.files, 1)
+  assert.ok(sidecar.totals.bytes > 0)
 })
 
 test('failed settings make the restore partial instead of done', () => {
@@ -716,6 +766,291 @@ test('rollback lets the same archive be restored again', () => {
   assert.ok(rb.result.forgotten >= 1)
   const again = cli(['restore', exp.result.name], home)
   assert.equal(again.ok, true)
+})
+
+// --- phase B: archive hardening and import ---
+
+test('an archive carrying a file the manifest never lists is rejected', () => {
+  const home = freshHome('extramember')
+  const exp = cli(['export', '--settings', 'none', '--no-mirror'], home)
+  const evil = repackArchive(exp.result.archive, (dir) => {
+    // inside a whitelisted prefix, so only the exact-set check can catch it
+    mkdirSync(join(dir, 'settings'), { recursive: true })
+    writeFileSync(join(dir, 'settings', 'smuggled.json'), '{"token":"x"}')
+  })
+  const name = placeInPrivate(home, evil, 'dshgo-backup-20261210-111111.tar')
+  const before = countSessions(home)
+  const res = cliFail(['restore', name, '--force'], home)
+  assert.ok(res !== null, 'an unlisted member must be refused')
+  assert.equal(res.exitCode, 3)
+  assert.match(res.error, /清单未登记/)
+  assert.equal(countSessions(home), before, 'nothing may be written')
+})
+
+test('an archive carrying a symlink member is rejected', () => {
+  const home = freshHome('symlinkmember')
+  const exp = cli(['export', '--settings', 'none', '--no-mirror'], home)
+  const evil = repackArchive(exp.result.archive, (dir) => {
+    mkdirSync(join(dir, 'settings'), { recursive: true })
+    symlinkSync('/etc/passwd', join(dir, 'settings', 'passwd.json'))
+  })
+  const name = placeInPrivate(home, evil, 'dshgo-backup-20261210-121212.tar')
+  const before = countSessions(home)
+  const res = cliFail(['restore', name, '--force'], home)
+  assert.ok(res !== null, 'a symlink member must be refused')
+  assert.equal(res.exitCode, 3)
+  assert.match(res.error, /条目类型/)
+  assert.equal(countSessions(home), before, 'nothing may be written')
+})
+
+test('the entry limit is checked before anything is extracted', () => {
+  const manifest = { files: [{ path: 'settings/a.json' }, { path: 'settings/b.json' }] }
+  const entries = [
+    { name: 'manifest.json', type: '-', directory: false },
+    { name: 'settings', type: 'd', directory: true },
+    { name: 'settings/a.json', type: '-', directory: false },
+    { name: 'settings/b.json', type: '-', directory: false },
+  ]
+  assert.throws(() => verifyArchiveShape(entries, manifest, { maxEntries: 2 }), /条目过多/)
+  assert.doesNotThrow(() => verifyArchiveShape(entries, manifest, { maxEntries: MAX_ENTRIES }))
+  // a member that is not in the manifest fails even when the count is fine
+  assert.throws(
+    () => verifyArchiveShape([...entries, { name: 'settings/c.json', type: '-', directory: false }], manifest),
+    /清单未登记/,
+  )
+  // a manifest entry with no member must fail too, otherwise restore reads a gap
+  assert.throws(
+    () => verifyArchiveShape(entries.slice(0, 3), manifest),
+    /缺少清单登记/,
+  )
+})
+
+test('the archive whitelist is defined once and shared by all three checks', () => {
+  assert.deepEqual(ARCHIVE_ROOTS, ALLOWED_PREFIXES.map((prefix) => prefix.slice(0, -1)))
+  const entries = [
+    { name: 'manifest.json', type: '-', directory: false },
+    ...ARCHIVE_ROOTS.map((root) => ({ name: root, type: 'd', directory: true })),
+  ]
+  const accepted = verifyArchiveShape(entries, { files: [] })
+  assert.deepEqual([...accepted.roots].sort(), [...ARCHIVE_ROOTS].sort())
+  // v1 archives must not carry workspace/ members: that is the v2 bump
+  assert.throws(() => verifyArchiveShape([...entries, { name: 'workspace', type: 'd', directory: true }], { files: [] }), /白名单/)
+  assert.equal(isAllowedPath('workspace/w1/file.txt'), false)
+  // the export list is derived from the same roots: only existing dirs are passed to tar
+  const staging = join(ROOT, 'whitelist-staging')
+  rmSync(staging, { recursive: true, force: true })
+  mkdirSync(join(staging, 'sessions'), { recursive: true })
+  mkdirSync(join(staging, 'workspace'), { recursive: true })
+  assert.deepEqual(archiveRootsFor(staging), ['manifest.json', 'sessions'])
+})
+
+test('the sidecar is a summary, not a second copy of the manifest', () => {
+  const home = freshHome('sidecarhome')
+  const exp = cli(['export', '--settings', 'none', '--no-mirror'], home)
+  const sidecar = JSON.parse(readFileSync(exp.result.archive.replace(/\.tar$/, '.json'), 'utf8'))
+  assert.equal(sidecar.manifest, undefined, 'the full manifest must not be duplicated')
+  assert.match(sidecar.sha256, /^[0-9a-f]{64}$/)
+  assert.equal(sidecar.sessions.length, exp.result.sessions)
+  assert.equal(typeof sidecar.createdAt, 'string')
+  assert.equal(sidecar.totals.files, exp.result.sessions)
+  // the index is rebuilt from the summary as well
+  rmSync(join(privateArchives(home), 'index.json'), { force: true })
+  const rebuilt = rebuildIndex(backupLayout(home))
+  assert.equal(rebuilt.archives.length, 1)
+  assert.equal(rebuilt.archives[0].sessions, exp.result.sessions)
+  assert.equal(rebuilt.archives[0].createdAt, sidecar.createdAt)
+})
+
+test('old full-manifest sidecars stay readable', () => {
+  const old = {
+    format: 'dsh-go-backup',
+    formatVersion: 1,
+    sha256: 'a'.repeat(64),
+    manifest: { createdAt: '2026-12-01T00:00:00.000Z', sessions: [{ originalId: 's1' }], settings: [{ key: 'ui' }] },
+  }
+  const fresh = {
+    format: 'dsh-go-backup',
+    formatVersion: 1,
+    sha256: 'b'.repeat(64),
+    createdAt: '2026-12-02T00:00:00.000Z',
+    sessions: [{ originalId: 's2' }],
+    settings: [{ key: 'agents' }],
+  }
+  assert.equal(sidecarSummary(old).sessions[0].originalId, 's1')
+  assert.equal(sidecarSummary(fresh).sessions[0].originalId, 's2')
+  assert.equal(sidecarSummary(null), null)
+  assert.equal(sidecarSummary({ sha256: 'c' }), null)
+})
+
+test('200 summary sidecars scan inside the 3 s view budget', () => {
+  const dir = join(ROOT, 'many-sidecars')
+  rmSync(dir, { recursive: true, force: true })
+  mkdirSync(dir, { recursive: true })
+  const sessions = Array.from({ length: 50 }, (_, i) => ({
+    originalId: `session-${i}`,
+    projectKey: '--tmp--',
+    cwd: '/tmp',
+    createdAt: 1796000000000 + i,
+    title: `对话 ${i}`,
+    file: `sessions/--tmp--/~0073${i}/session.v4.jsonl.zstd`,
+    bytes: 4096,
+    sha256: 'd'.repeat(64),
+  }))
+  for (let i = 0; i < 200; i++) {
+    const day = String(1 + (i % 28)).padStart(2, '0')
+    const suffix = i < 28 ? '' : `-${i}`
+    const name = `dshgo-backup-202612${day}-120000${suffix}.tar`
+    writeFileSync(join(dir, name), Buffer.alloc(1024))
+    writeFileSync(join(dir, name.replace(/\.tar$/, '.json')), JSON.stringify({
+      format: 'dsh-go-backup',
+      formatVersion: 1,
+      sha256: 'e'.repeat(64),
+      createdAt: `2026-12-${day}T04:00:00.000Z`,
+      sessions,
+      settings: [{ key: 'ui', target: 'dsh-go/ui.json' }],
+      totals: { files: 51, bytes: 204800 },
+    }))
+  }
+  const started = process.hrtime.bigint()
+  const out = scanArchiveDir(dir)
+  const ms = Number(process.hrtime.bigint() - started) / 1e6
+  assert.equal(out.length, 200)
+  assert.equal(out[0].sessions, 50, 'sessions must come from the summary')
+  assert.ok(ms < 3000, `scanning took ${ms.toFixed(0)} ms, over the 3 s view budget`)
+})
+
+test('import copies a shared archive into the private dir and reports its sha256', () => {
+  const home = freshHome('importhome')
+  const exp = cli(['export', '--settings', 'none'], home)
+  const name = exp.result.name
+  const shared = join(process.env.DSHGO_PERSISTENT_DIR, 'backups', name)
+  assert.ok(existsSync(shared), 'archive must be mirrored first')
+  assert.equal(existsSync(join(privateArchives(home), name)), false, 'mirroring drops the private copy')
+
+  const res = cli(['import', name], home)
+  assert.equal(res.ok, true)
+  assert.equal(res.result.imported, true)
+  assert.equal(res.result.name, name)
+  assert.match(res.result.sha256, /^[0-9a-f]{64}$/)
+  const priv = join(privateArchives(home), name)
+  assert.ok(existsSync(priv))
+  assert.equal(res.result.sha256, createHash('sha256').update(readFileSync(priv)).digest('hex'))
+  // the sidecar is rewritten from the archive we just hashed, never copied
+  const sidecar = JSON.parse(readFileSync(priv.replace(/\.tar$/, '.json'), 'utf8'))
+  assert.equal(sidecar.sha256, res.result.sha256)
+  assert.equal(sidecar.manifest, undefined)
+  assert.equal(sidecar.sessions.length, exp.result.sessions)
+})
+
+test('an imported archive is listed even without a shared copy', () => {
+  const home = freshHome('importlist')
+  const exp = cli(['export', '--settings', 'none', '--no-mirror'], home)
+  const name = exp.result.name
+  const downloads = join(ROOT, 'downloads')
+  rmSync(downloads, { recursive: true, force: true })
+  mkdirSync(downloads, { recursive: true })
+  copyFileSync(exp.result.archive, join(downloads, name))
+  rmSync(join(privateArchives(home), name))
+  rmSync(join(privateArchives(home), name.replace(/\.tar$/, '.json')))
+
+  const res = cli(['import', join(downloads, name)], home)
+  assert.equal(res.result.imported, true)
+  const listed = cli(['list'], home).result.archives
+  const entry = listed.find((item) => item.file === name)
+  assert.ok(entry, 'the imported archive must be listed')
+  assert.equal(entry.location, 'private')
+  assert.equal(entry.sessions, exp.result.sessions)
+})
+
+test('import refuses to overwrite a private copy unless --force', () => {
+  const home = freshHome('importforce')
+  const exp = cli(['export', '--settings', 'none'], home)
+  const name = exp.result.name
+  cli(['import', name], home)
+  const first = readFileSync(join(privateArchives(home), name))
+  const refused = cliFail(['import', name], home)
+  assert.ok(refused !== null, 'a second import must be refused')
+  assert.match(refused.error, /已存在|同名/)
+  assert.deepEqual(readFileSync(join(privateArchives(home), name)), first, 'existing copy untouched')
+  const forced = cli(['import', name, '--force'], home)
+  assert.equal(forced.result.imported, true)
+})
+
+test('a rejected import leaves no partial file behind', () => {
+  const home = freshHome('importbroken')
+  const exp = cli(['export', '--settings', 'none', '--no-mirror'], home)
+  const evil = repackArchive(exp.result.archive, (dir) => {
+    mkdirSync(join(dir, 'settings'), { recursive: true })
+    writeFileSync(join(dir, 'settings', 'smuggled.json'), '{}')
+  })
+  const name = 'dshgo-backup-20261210-131313.tar'
+  mkdirSync(join(process.env.DSHGO_PERSISTENT_DIR, 'backups'), { recursive: true })
+  copyFileSync(evil, join(process.env.DSHGO_PERSISTENT_DIR, 'backups', name))
+  const res = cliFail(['import', name], home)
+  assert.ok(res !== null, 'a malformed archive must not be imported')
+  assert.match(res.error, /清单未登记/)
+  const leftovers = readdirSync(privateArchives(home)).filter((entry) => entry.includes('.part'))
+  assert.deepEqual(leftovers, [], 'a failed import must clean up its .part files')
+  assert.equal(existsSync(join(privateArchives(home), name)), false)
+})
+
+test('import rejects a file this plugin did not produce', () => {
+  const home = freshHome('importname')
+  const stray = join(ROOT, 'random.tar')
+  writeFileSync(stray, 'not an archive')
+  const res = cliFail(['import', stray], home)
+  assert.ok(res !== null)
+  assert.match(res.error, /备份名/)
+})
+
+test('restore refuses shared-storage archives until they are imported', () => {
+  const home = freshHome('sharedrefuse')
+  const exp = cli(['export', '--settings', 'none'], home)
+  const name = exp.result.name
+  const shared = join(process.env.DSHGO_PERSISTENT_DIR, 'backups', name)
+  assert.ok(existsSync(shared))
+  const byPath = cliFail(['restore', shared], home)
+  assert.ok(byPath !== null, 'a shared path must be refused')
+  assert.equal(byPath.exitCode, 3)
+  assert.match(byPath.error, /import/)
+  const byName = cliFail(['restore', name], home)
+  assert.ok(byName !== null, 'a name that only exists on shared storage must be refused')
+  assert.match(byName.error, /import/)
+  assert.equal(existsSync(join(privateArchives(home), name)), false, 'a refused restore must not import')
+})
+
+test('restore --recover-shared imports first and then restores', () => {
+  const home = freshHome('recovershared')
+  const exp = cli(['export', '--settings', 'none'], home)
+  const name = exp.result.name
+  const res = cli(['restore', name, '--recover-shared'], home)
+  assert.equal(res.ok, true)
+  assert.ok(res.result.report.sessions.length > 0)
+  assert.ok(existsSync(join(privateArchives(home), name)), 'the archive must now be private')
+  assert.ok(res.result.report.warnings.some((warning) => warning.includes('共享存储')))
+})
+
+test('a private archive is preferred when both stores have the same name', () => {
+  const home = freshHome('bothstores')
+  const exp = cli(['export', '--settings', 'none'], home)
+  const name = exp.result.name
+  cli(['import', name], home)
+  const res = cli(['restore', name, '--force'], home)
+  assert.equal(res.ok, true)
+  assert.equal(res.result.report.archive, join(privateArchives(home), name))
+  assert.equal(res.result.report.warnings.some((warning) => warning.includes('共享存储')), false)
+})
+
+test('--recover-shared refuses a stale private copy of a different archive', () => {
+  const home = freshHome('staleprivate')
+  const exp = cli(['export', '--settings', 'none'], home)
+  const name = exp.result.name
+  cli(['import', name], home)
+  // replace the private copy with a different (still valid) export of the same name
+  writeFileSync(join(privateArchives(home), name), Buffer.from('junk'))
+  const res = cliFail(['restore', name, '--recover-shared'], home)
+  assert.ok(res !== null, 'a mismatched private copy must not be silently used')
+  assert.match(res.error, /import --force|不一致/)
 })
 
 rmSync(ROOT, { recursive: true, force: true })

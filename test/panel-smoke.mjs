@@ -204,8 +204,9 @@ const tars = readdirSync(storeDir).filter((name) => name.endsWith('.tar'))
 assert.equal(tars.length, 1, 'one fresh archive')
 const sidecarFile = join(storeDir, tars[0].replace(/\.tar$/, '.json'))
 const sidecar = JSON.parse(readFileSync(sidecarFile, 'utf8'))
-assert.equal(sidecar.manifest.sessions.length, 3, 'archive holds three sessions')
-sidecar.manifest.sessions = [...sidecar.manifest.sessions].sort((a, b) => a.createdAt - b.createdAt)
+assert.equal(sidecar.sessions.length, 3, 'archive holds three sessions')
+assert.equal(sidecar.manifest, undefined, 'the sidecar must not duplicate the manifest')
+sidecar.sessions = [...sidecar.sessions].sort((a, b) => a.createdAt - b.createdAt)
 writeFileSync(sidecarFile, JSON.stringify(sidecar, null, 2))
 
 const openedPicker = registered.panels.backup.actions.openPicker()
@@ -232,6 +233,16 @@ assert.equal(typeof rows[0].action.args.id, 'string')
 const byIndex = registered.panels.backup.actions.pickSession({}, { value: { index: '1' } })
 assert.equal(byIndex.patch.pickedLabel, `将恢复：${rows[1].title}`, 'index args stay in display order')
 assert.equal(markedRows(pickerRows())[0].title, rows[1].title, 'index pick marks that displayed row')
+
+// 0.1.16 and earlier nested a full manifest in the sidecar: those archives stay
+// restorable, so the panel must read both shapes
+writeFileSync(sidecarFile, JSON.stringify({
+  format: sidecar.format,
+  formatVersion: sidecar.formatVersion,
+  sha256: sidecar.sha256,
+  manifest: { createdAt: sidecar.createdAt, sessions: sidecar.sessions, settings: sidecar.settings, totals: sidecar.totals },
+}, null, 2))
+assert.equal(pickerRows().length, 3, 'a legacy sidecar still lists every session')
 
 const cancelOne = registered.panels.backup.actions.restoreOne({}, { value: { confirmed: false } })
 assert.equal(cancelOne.toast, '已取消')

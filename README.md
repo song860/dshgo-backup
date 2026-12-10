@@ -8,6 +8,8 @@ dsh-go 手机 App 的原生插件：备份和恢复**会话**与**主机侧设�
 特点：
 
 - 备份默认落在手机共享存储，**卸载重装 App 不丢**；插件本体也会一起发布，重装后能装回来。
+- 恢复只从私有目录读归档：共享存储、下载目录里的文件要先 `import`（`--recover-shared` 自动导入）。
+  这样做是因为归档旁边的 sidecar 可以和归档一起被替换，只有私有副本才可信。
 - 恢复一律生成**新会话 id**，不覆盖、不删除任何已有对话。
 - 核心逻辑是一个独立 CLI，不依赖引擎私有接口，不重启任何进程；**不装插件也能用**。
 
@@ -144,8 +146,12 @@ dsh plugin --profile web add "$DSH_HOME/dsh-go/plugins/dshgo-backup"
 
 ```sh
 node "/sdcard/Download/DSH-Go/cli/bin/dshgo-backup.mjs" list
+node "/sdcard/Download/DSH-Go/cli/bin/dshgo-backup.mjs" import <归档名>
 node "/sdcard/Download/DSH-Go/cli/bin/dshgo-backup.mjs" restore <归档名> --settings default
 ```
+
+恢复只读**私有目录**：共享存储里的归档要先 `import`（复制进私有目录并打印 sha256），
+`--recover-shared` 会让 `restore` 自动先导入。面板点恢复时已经默认带这个旗标。
 
 ## 恢复行为
 
@@ -156,6 +162,8 @@ node "/sdcard/Download/DSH-Go/cli/bin/dshgo-backup.mjs" restore <归档名> --se
   没选中的会话会记进 `unselected`，不算失败；子代理的父会话没被选中时，该子会话默认跳过
   （`--allow-orphan` 可保留原引用）。
 
+- 恢复只从私有目录读归档：共享存储、下载目录里的文件要先 `import`（`--recover-shared` 自动导入）。
+  这样做是因为归档旁边的 sidecar 可以和归档一起被替换，只有私有副本才可信。
 - 恢复一律生成**新会话 id**，不覆盖、不删除任何已有对话。
 - 被引擎删除过的会话 id 有永久墓碑，所以不能原地恢复——这是设计，不是缺陷。
 - 恢复后副本保留原 `createdAt`，会排在原会话附近，不在列表顶部。
@@ -195,8 +203,9 @@ node bin/dshgo-backup.mjs export-session <sessionId>
 node bin/dshgo-backup.mjs list [--rebuild]
 node bin/dshgo-backup.mjs sync
 node bin/dshgo-backup.mjs delete <归档名>
+node bin/dshgo-backup.mjs import <归档> [--force]
 node bin/dshgo-backup.mjs verify <归档>
-node bin/dshgo-backup.mjs restore <归档> [--settings default|none|ui,agents] [--allow-engine] [--force] [--settings-only]
+node bin/dshgo-backup.mjs restore <归档> [--settings default|none|ui,agents] [--allow-engine] [--force] [--settings-only] [--recover-shared]
 node bin/dshgo-backup.mjs rollback <restoreId>
 node bin/dshgo-backup.mjs status [jobId]
 ```
