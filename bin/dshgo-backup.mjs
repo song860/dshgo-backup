@@ -1456,11 +1456,12 @@ function recoveryNote(bundle = null, dshHome = null) {
     `  node "${cliPath}" verify <归档名>`,
     `  node "${cliPath}" restore <归档名> --settings default`,
     `  node "${cliPath}" restore <归档名> --workspace all --session none --settings none   # 只恢复工作区文件`,
-    `  node "${cliPath}" restore <归档名> --plugins auto --session none --settings none     # 装回原生插件；本机没装备份插件时连它一起装回`,
+    `  node "${cliPath}" restore <归档名> --plugins auto --session none --settings none     # 只装插件；本机没装备份插件时连它一起装回`,
+    `  node "${cliPath}" restore <归档名> --all --recover-shared                           # 全部恢复：工作区、会话、设置、插件（已装跳过）`,
     '',
     '说明：',
     '- 恢复只读私有目录：共享存储里的归档要先 import；面板点恢复会自动导入。',
-    '- 装插件会调用 dsh plugin add；同名默认跳过，加 --force 才把旧目录改名成 .bak-<时间> 再装，失败会回滚。',
+    '- 装插件会调用 dsh plugin add（「全部恢复」也会装）；同名默认跳过，加 --force 才把旧目录改名成 .bak-<时间> 再装，失败会回滚。',
     '- engines.dsh 与本机不匹配时默认拒绝；确认可用再加 --allow-engine（会写一条只对该版本生效的豁免）。',
     '- 恢复会生成新会话 id，不覆盖、不删除任何已有对话。',
     '- 恢复是写盘操作；如果 App 会话列表没变化，先重进列表，仍看不到再重启引擎。',
@@ -1890,8 +1891,9 @@ async function cmdRestore({ options, positional }) {
   ensureLayout(layout)
   requireNoRunningJob(layout)
 
-  // --all is the shorthand for "workspaces, sessions and the default settings, in
-  // that order". An explicit flag always wins over it.
+  // --all is the shorthand for "workspaces, sessions, the default settings and the
+  // archived plugins, in that order". An explicit flag always wins over it, so
+  // `--plugins none` still gives a data-only restore.
   const settingsOnly = options['settings-only'] === true
   if (options.all === true) {
     if (settingsOnly) throw new CliError('--all 和 --settings-only 不能一起用', 3)
@@ -1905,15 +1907,20 @@ async function cmdRestore({ options, positional }) {
   if (settingsOnly && options.session !== undefined && String(options.session) !== 'none') {
     throw new CliError('--settings-only 不能和 --session 一起用', 3)
   }
-  // --all never installs plugins: a plugin can replace running code, so it needs
-  // its own explicit `--plugins` (plan §4.4 step 4)
+  // --all installs the archived plugins too; `--plugins none` stays available for
+  // a data-only run. A plain `restore` (no --all) is still data-only: installing
+  // a plugin replaces running code, so it never happens by accident.
   if (settingsOnly && options.plugins !== undefined && String(options.plugins) !== 'none') {
     throw new CliError('--settings-only 不能和 --plugins 一起用', 3)
   }
   const withSessions = !settingsOnly && String(options.session ?? 'all') !== 'none'
   const withSettings = settingsOnly || (options.settings !== undefined && String(options.settings) !== 'none')
   const withWorkspace = options.workspace !== undefined && String(options.workspace) !== 'none'
-  const withPlugins = options.plugins !== undefined && String(options.plugins) !== 'none'
+  // an explicit --plugins always wins; --all implies `auto`, a plain restore none
+  const pluginChoice = options.plugins !== undefined
+    ? options.plugins
+    : (options.all === true ? 'auto' : undefined)
+  const withPlugins = pluginChoice !== undefined && String(pluginChoice) !== 'none'
   if (!withSessions && !withSettings && !withWorkspace && !withPlugins) {
     throw new CliError('没有选择任何要恢复的内容（--session / --settings / --workspace / --plugins 至少选一项）', 3)
   }
@@ -2143,14 +2150,18 @@ async function cmdRestore({ options, positional }) {
       try {
         selection = selectPluginsForRestore({
           plugins: manifest.plugins ?? [],
-          value: options.plugins,
+          value: pluginChoice,
           self: selfInstalled ? PLUGIN_NAME : null,
         })
       } catch (error) {
         // a name the user asked for that cannot be installed: nothing written yet
         throw new CliError(error.message, 3)
       }
-      if ((manifest.plugins ?? []).length === 0) warnings.push('归档里没有插件，--plugins 未安装任何东西')
+      // only an explicit --plugins deserves this line: `--all` on a data-only
+      // archive is normal, not a mistake
+      if ((manifest.plugins ?? []).length === 0 && options.plugins !== undefined) {
+        warnings.push('归档里没有插件，--plugins 未安装任何东西')
+      }
       // replacing the copy that is running now is worth a line of its own: `auto`
       // steps over an installed copy, while a fresh host gets it back
       if (selection.selected.some((entry) => entry.name === PLUGIN_NAME)) {

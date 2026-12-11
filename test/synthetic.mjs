@@ -2856,6 +2856,29 @@ test('restore --plugins installs a local plugin and calls dsh plugin add', () =>
   assert.equal(status.result.plugins.installed, 1)
 })
 
+test('restore --all installs the archived plugins too', () => {
+  const { home, name } = pluginArchiveFixture({ tag: 'all-plugins' })
+  const stub = stubDsh()
+  const res = cli(['restore', name, '--all'], home, stub.env)
+  assert.equal(res.ok, true)
+  const row = res.result.report.plugins[0]
+  assert.equal(row.action, 'installed', '--all puts the plugin back')
+  assert.equal(row.name, 'local-thing')
+  assert.equal(stub.calls().length, 1)
+  assert.ok(existsSync(join(home, 'dsh-go', 'plugins', 'local-thing', 'package.json')))
+  assert.ok(res.result.report.warnings.some((line) => line.includes('重启引擎')), 'the restart is named')
+})
+
+test('restore --all --plugins none stays data-only', () => {
+  const { home, name } = pluginArchiveFixture({ tag: 'all-none' })
+  const stub = stubDsh()
+  const res = cli(['restore', name, '--all', '--plugins', 'none'], home, stub.env)
+  assert.equal(res.ok, true)
+  assert.equal(stub.calls().length, 0, 'an explicit none beats --all')
+  assert.equal(res.result.report.plugins.length, 0)
+  assert.equal(existsSync(join(home, 'dsh-go', 'plugins', 'local-thing')), false)
+})
+
 test('an existing plugin directory is skipped unless --force renames it aside', () => {
   const { home, name } = pluginArchiveFixture({ tag: 'conflict' })
   const target = join(home, 'dsh-go', 'plugins', 'local-thing')

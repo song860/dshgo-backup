@@ -29,16 +29,8 @@ DSH Go 手机应用的原生插件：备份和恢复**会话**、**主机侧设�
 
 市场安装前会核对 npm registry 声明的摘要。
 
-### 重装 App 之后
-
-卸载重装会清空 App 私有目录，已装的插件和私有归档都会消失；共享存储里的备份不受影响。装回的顺序是：
-
-1. 按上面的市场步骤重新安装本插件。
-2. 重启一次引擎，面板回到「全部功能」。
-3. 选中一份备份恢复：会话、设置、工作区按需勾选，共享存储里的归档由面板自动导入。
-4. 其它插件用「恢复插件」或 `restore --plugins auto` 单独装回，不会跟着「全部恢复」自动安装。
-
-命令行等价：先 `import` 再 `restore`，或者直接给 `restore` 加 `--recover-shared`。
+重装 App 后按同样步骤装回本插件即可；没有网络或市场不可用时，用 `.tgz` 离线装回，
+见 [重装 App 之后怎么恢复](#重装-app-之后怎么恢复)。
 
 ### 从 npm 安装
 
@@ -123,8 +115,8 @@ dsh plugin --profile web remove @song860/dshgo-backup
 - 估算在打开视图时算一次，勾选框的点按不会重新扫描；改动工作区后重新打开即可刷新。
 - 不含附件与凭据。
 
-面板主界面的「全部恢复」等价 `restore <归档> --all`：**工作区 → 全部会话 → 默认设置**，
-插件不自动装（单独点「恢复插件」）。
+面板主界面的「全部恢复」等价 `restore <归档> --all`：**工作区 → 全部会话 → 默认设置 → 备份里的插件**。
+已在本机装过的插件会跳过；只想恢复数据时加 `--plugins none`，或在面板里单点「恢复插件」逐项确认。
 
 只想要会话、不把设置写进共享存储：
 
@@ -167,7 +159,7 @@ node bin/dshgo-backup.mjs export --with workspace --workspace /path/to/project-a
   `originalPath`、`title`、文件数/字节数和跳过示例；导出结果的 `workspaces` 字段给出每个工作区的
   跳过计数（`node_modules`、`sensitive`、`too-large` 等）。
 - **恢复**（0.1.20 起）：`restore <归档> --workspace all` 把工作区写回磁盘，规则见下一节
-  「恢复工作区文件」。`--all` 表示工作区 → 会话 → 默认设置一次做完。
+  「恢复工作区文件」。`--all` 表示工作区 → 会话 → 默认设置 → 插件一次做完。
 
 ## 备份原生插件
 
@@ -197,7 +189,8 @@ node bin/dshgo-backup.mjs export --with sessions,workspace,plugins  # 会话 + �
 
 ## 恢复原生插件
 
-插件不在默认恢复范围内（`--all` 也不包含它）：安装插件会替换运行中的代码，因此必须单独确认。
+插件不在默认恢复范围内：普通的 `restore` 不会安装插件，`--all` 会一并安装（见下）。
+安装插件会替换运行中的代码，因此单点「恢复插件」时仍要逐项确认。
 
 ```sh
 node bin/dshgo-backup.mjs restore <归档> --plugins auto --session none --settings none   # 装回全部可恢复的插件
@@ -223,7 +216,7 @@ node bin/dshgo-backup.mjs restore <归档> --plugins <包名> --session none --s
   才会跳过，以避免替换正在运行的副本；重装 App 后本机没有它，`auto` 会按普通插件安装。如需覆盖或升级
   已装副本用 `--plugins @song860/dshgo-backup --force`（旧目录改名 `.bak-<时间>`）。
 - 面板：选中带插件的备份后点「恢复插件」，逐项「装回」（点一次确认、再点一次执行）；
-  已存在的行会写「已存在 · 将跳过（命令行 --force 可覆盖）」。「全部恢复」不会安装插件。
+  已存在的行会写「已存在 · 将跳过（命令行 --force 可覆盖）」。「全部恢复」会一并安装可恢复的插件。
 
 ## 恢复工作区文件
 
@@ -231,7 +224,7 @@ node bin/dshgo-backup.mjs restore <归档> --plugins <包名> --session none --s
 
 ```sh
 node bin/dshgo-backup.mjs restore <归档> --workspace all --session none --settings none  # 只恢复工作区
-node bin/dshgo-backup.mjs restore <归档> --all                                          # 工作区 → 会话 → 默认设置
+node bin/dshgo-backup.mjs restore <归档> --all                                          # 工作区 → 会话 → 默认设置 → 插件
 node bin/dshgo-backup.mjs restore <归档> --workspace w1,w2                              # 只恢复指定工作区（key 或原路径）
 ```
 
@@ -315,9 +308,23 @@ node bin/dshgo-backup.mjs restore <归档> --workspace w1,w2                    
 
 ## 重装 App 之后怎么恢复
 
-插件本体安装在 `$DSH_HOME/dsh-go/plugins/` 下，卸载重装后会消失；共享存储中保留同样的副本。
+插件本体安装在 `$DSH_HOME/dsh-go/plugins/` 下，卸载重装后会消失；共享存储里的备份和插件包副本不受影响。
 
-不使用终端：`设置 › 插件 › 已安装 › 从本地导入`，选 `<共享存储>/song860-dshgo-backup-<版本>.tgz`（等价于下面的命令行方式）。
+**首选：从插件市场装回**
+
+1. `设置 › 插件 › 插件市场`，搜索「备份与恢复」或 `@song860/dshgo-backup`，安装到本机。
+2. 重启一次引擎，面板回到「全部功能」。
+3. 选中一份备份点「全部恢复」：工作区 → 全部会话 → 默认设置 → 备份里的插件，一次做完；已装过的插件会跳过。
+
+**离线备选：没有网络、市场不可用，或想全程不联网装回时**，用事先保留的 `.tgz` 从本地导入：
+
+1. 准备 `song860-dshgo-backup-<版本>.tgz`（`Releases` 里的附件，或共享存储里的同名校验副本）。
+2. `设置 › 插件 › 已安装 › 从本地导入`，选中该文件。
+3. 重启一次引擎。
+
+上面的两种方式都不需要终端，也不需要事先导入备份：面板会直接读取共享存储目录，原有备份立即出现在列表里。
+
+需要终端时（`node` 与 `dsh` 都可用）：
 
 ```sh
 # 1) 装回插件（只想恢复会话可跳到第 2 段）
@@ -328,8 +335,7 @@ dsh plugin --profile web add "$DSH_HOME/dsh-go/plugins/dshgo-backup"
 # 2) 重启引擎：App →「引擎」页 → 重启
 ```
 
-`$DSH_HOME` 默认是 `/root/.dsh`。目录名不要求等于包名。重新安装后**无需导入备份**：
-面板会直接读取共享存储目录，原有备份会立即出现在列表中。
+`$DSH_HOME` 默认是 `/root/.dsh`。目录名不要求等于包名。
 
 **只恢复会话**（不安装插件也可以；CLI 位于共享存储的 `cli/` 目录）：
 
@@ -342,15 +348,13 @@ node "/sdcard/Download/DSH-Go/cli/bin/dshgo-backup.mjs" restore <归档名> --se
 恢复只读取**私有目录**：共享存储中的归档需先 `import`（复制进私有目录并打印 sha256），
 `--recover-shared` 会让 `restore` 自动先导入。面板执行恢复时默认会带上该参数。
 
-如果备份时带了插件（`--with plugins`），归档里也含本插件自身的源码（即使它是 npm 装的）。
-但这**不会让 App 自动装回插件**：它只是让归档中有一份可直接运行的 CLI。没有共享 `cli/` 或 npm 时：
+如果备份时带了插件（`--with plugins`），归档里也含本插件自身的源码（即使它是 npm 装的）：
+它让归档自带走一份可直接运行的 CLI，离线时也能用。连共享 `cli/` 和 npm 都没有时：
 
 ```sh
 tar -xf <归档> plugins/<safeName>
 node "plugins/<safeName>/bin/dshgo-backup.mjs" restore <归档> --plugins auto --session none --settings none
 ```
-
-安装完成后重启引擎，面板才会出现。需要终端以及 `node`/`dsh`。如果希望全程不使用终端，可在重装前保留一份 Releases 中的 `.tgz`，再通过 App `设置 › 插件 › 已安装 › 从本地导入` 安装。
 
 ## 恢复行为
 
@@ -371,8 +375,8 @@ node "plugins/<safeName>/bin/dshgo-backup.mjs" restore <归档> --plugins auto -
 - 工作区路径不存在的会话会跳过（并写进报告），避免恢复出打不开的会话；
   换到新机器时先恢复工作区（面板「恢复工作区」或「全部恢复」；命令行 `--workspace all` / `--all`
   会自动先写工作区再写会话），或者手动建好与原机同名的目录再跑一次恢复。
-- 面板「全部恢复」= `--all`：工作区先落地，再写会话，最后合并默认设置；某一类失败时其余继续，
-  任务标记为「部分完成」。插件不会被「全部恢复」自动安装。
+- 面板「全部恢复」= `--all`：工作区先落地，再写会话，最后合并默认设置，最后安装备份里的插件；
+  某一类失败时其余继续，任务标记为「部分完成」。
 
 ## 包含 / 不包含
 

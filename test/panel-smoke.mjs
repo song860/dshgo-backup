@@ -545,7 +545,8 @@ assert.match(refusedInstall.toast, /--force/, 'the panel says where the override
 registered.panels.backup.actions.closePlugins()
 assert.ok(JSON.stringify(registered.panels.backup.view({}, { locale: 'zh-CN' })).includes('设置与说明'), 'back from the plugin view')
 
-// 全部恢复 must not install plugins: it is a data restore, not a code change
+// 全部恢复 is the literal one-tap restore: data first, then the plugins in the
+// archive (an already installed copy is skipped, never overwritten)
 writeSmokePlugin('local-second')
 registerSmokePlugins(['local-smoke', 'local-second'])
 exportWithPlugins()
@@ -557,9 +558,9 @@ const fullStart = registered.panels.backup.actions.restoreNow({}, { value: { con
 assert.equal(typeof fullStart.toast, 'string')
 const fullJob = await waitForJob('restore', fullStartedAt)
 assert.ok(fullJob.result, `full restore finished: ${fullJob.state} ${fullJob.error ?? ''}`)
-assert.equal(existsSync(join(HOME, 'dsh-go', 'plugins', 'local-second')), false, '全部恢复 installs no plugin')
-assert.equal(stubCalls().length, callsBeforeFull, 'no dsh call from 全部恢复')
-assert.ok(fullJob.result.needRestart.some((line) => line.includes('插件')), 'the uninstalled payload is warned about')
+assert.equal(existsSync(join(HOME, 'dsh-go', 'plugins', 'local-second', 'package.json')), true, '全部恢复 installs the plugin')
+assert.ok(stubCalls().length > callsBeforeFull, '全部恢复 ran dsh plugin add')
+assert.ok(fullJob.result.needRestart.some((line) => line.includes('插件')), 'the restart is asked for')
 
 // --- scope with workspace, and the workspace restore entry (phase I) -------
 registered.panels.backup.actions.backupNow()
@@ -627,13 +628,14 @@ assert.equal(inPlaceJob.result.workspacePaths[0], WS, 'the empty directory is fi
 assert.ok(existsSync(join(WS, 'src', 'index.js')))
 registered.panels.backup.actions.closeWorkspaces()
 
-// 全部恢复 is --all: workspace first, then sessions, then the default settings
+// 全部恢复 is --all: workspace first, then sessions, then the default settings,
+// then whatever plugins the archive carries (this one has none)
 const allStart = new Date().toISOString()
 registered.panels.backup.actions.restoreNow({}, { value: { confirmed: true } })
 const allJob = await waitForJob('restore', allStart)
 assert.equal(allJob.result.workspaces.restored, 1, '全部恢复 restores the workspace')
 assert.ok(allJob.result.restored >= 1, '全部恢复 restores sessions afterwards')
-assert.equal(existsSync(join(HOME, 'dsh-go', 'plugins', 'local-second')), false, '全部恢复 still installs no plugin')
+assert.equal(existsSync(join(HOME, 'dsh-go', 'plugins', 'local-second', 'package.json')), true, 'an installed plugin is left in place')
 
 // 25 workspaces would blow the view budget: only 20 rows plus a hint
 const manySidecar = sidecarIn(wsExport.result.name)
