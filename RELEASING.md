@@ -94,6 +94,13 @@ dsh plugin --profile web add <仓库目录>
 
 App「引擎」页重启引擎，确认面板显示新版本号。
 
+手动跑 `export` 自测时，**必须**把共享存储指到临时目录，否则会对着真实的
+`/sdcard/Download/DSH-Go/backups` 跑保留策略：
+
+```sh
+DSHGO_PERSISTENT_DIR=/tmp/rel-check node bin/dshgo-backup.mjs export --dsh-home /tmp/rel-home --no-mirror ...
+```
+
 ## 9. 发布后自检
 
 - 面板顶部「版本」显示新号；点一次「立即备份」成功。

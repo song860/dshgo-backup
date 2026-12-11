@@ -288,7 +288,8 @@ node bin/dshgo-backup.mjs restore <归档> --workspace w1,w2                    
 `pluginBundle` 会给出 `{path, sha256, version, files, tarball}`（`tarball` 为 `{name, bytes, sha256}`）。
 
 **保留份数**：整机备份最近 2 份、单会话导出最近 5 份；每个归档只存一份（在共享存储）。
-`--keep-full 3` / `--keep-session 10` 可调。
+`--keep-full 3` / `--keep-session 10` 可调。清理只针对**本机索引里登记过**的归档：共享存储里由别的
+`DSH_HOME` 留下的、或索引丢失后重新发现的归档，不会被自动删掉；`--no-mirror` 也不清理共享存储。
 
 ## 重装 App 之后怎么恢复
 

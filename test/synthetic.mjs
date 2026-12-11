@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -12,7 +12,7 @@ import { latestStatus } from '../lib/core/job.mjs'
 import { FORMAT_VERSION, backupLayout, projectKey, encodeSegment, defaultPersistentRoot, displayPath } from '../lib/core/paths.mjs'
 import { MAX_BUFFER, MAX_ENTRIES, archiveRootsFor, verifyArchiveShape } from '../lib/core/archive.mjs'
 import { ALLOWED_PREFIXES, ARCHIVE_ROOTS, MAX_MANIFEST_BYTES, assertManifest, createManifest, finalizeManifest, isAllowedPath, prefixesForVersion, rootsForVersion, serializeManifest } from '../lib/core/manifest.mjs'
-import { rebuildIndex, scanArchiveDir, sidecarSummary } from '../lib/core/report.mjs'
+import { pruneStores, rebuildIndex, scanArchiveDir, sidecarSummary } from '../lib/core/report.mjs'
 import { WORKSPACE_MAX_BYTES, WORKSPACE_MAX_FILES, checkEntryBudget, checkWorkspaceLimits, collectWorkspaceFiles, discoverWorkspaces, matchesSensitiveName, placeWorkspace, planWorkspaceTarget, restorableWorkspaceTarget, restoreWorkspaceFiles, selectWorkspacesForRestore, spaceNeeds } from '../lib/core/workspace.mjs'
 import { allocateSafeName, collectPluginFiles, pluginBundleProblem, safePluginName } from '../lib/core/plugins.mjs'
 import { PLUGIN_INSTALL_TIMEOUT_MS, compareDshVersions, parseDshVersion, satisfiesDshRange } from '../lib/core/plugin-restore.mjs'
@@ -524,11 +524,16 @@ test('_no-cwd sessions are excluded unless requested', () => {
 })
 
 test('retention: 2 full backups, 5 session exports, one copy each', () => {
-  for (let i = 0; i < 4; i++) cli(['export'], SRC)
-  for (let i = 0; i < 6; i++) cli(['export-session', 'session-beta'], SRC)
+  // its own store: earlier tests leave their own (now foreign) archives behind
+  const shared = join(ROOT, 'retention-shared')
+  rmSync(shared, { recursive: true, force: true })
+  mkdirSync(shared, { recursive: true })
+  const env = { DSHGO_PERSISTENT_DIR: shared }
+  for (let i = 0; i < 4; i++) cli(['export'], SRC, env)
+  for (let i = 0; i < 6; i++) cli(['export-session', 'session-beta'], SRC, env)
 
   const privateTars = readdirSync(join(SRC, 'dsh-go-backup', 'archives')).filter((name) => name.endsWith('.tar'))
-  const sharedTars = readdirSync(join(process.env.DSHGO_PERSISTENT_DIR, 'backups')).filter((name) => name.endsWith('.tar'))
+  const sharedTars = readdirSync(join(shared, 'backups')).filter((name) => name.endsWith('.tar'))
 
   // mirrored archives must not stay duplicated in the private dir
   assert.deepEqual(privateTars, [], 'private copies should be dropped after mirroring')
@@ -536,9 +541,60 @@ test('retention: 2 full backups, 5 session exports, one copy each', () => {
   assert.equal(sharedTars.filter((name) => name.includes('-session.tar')).length, 5, 'session exports')
 
   // every listed archive must actually resolve
-  const listed = cli(['list'], SRC).result.archives
+  const listed = cli(['list'], SRC, env).result.archives
   assert.equal(listed.length, 7)
   for (const entry of listed) assert.ok(existsSync(entry.path), `missing ${entry.file}`)
+})
+
+test('retention never deletes an archive its own index does not list', () => {
+  const home = join(ROOT, 'prune-home')
+  const shared = join(ROOT, 'prune-shared')
+  rmSync(home, { recursive: true, force: true })
+  rmSync(shared, { recursive: true, force: true })
+  mkdirSync(shared, { recursive: true })
+  const layout = backupLayout(home)
+  mkdirSync(layout.archives, { recursive: true })
+  const owned = [
+    'dshgo-backup-20261210-220001.tar',
+    'dshgo-backup-20261210-220002.tar',
+    'dshgo-backup-20261210-220003.tar',
+  ]
+  const index = { version: 1, archives: [] }
+  owned.forEach((file, i) => {
+    const path = join(shared, file)
+    writeFileSync(path, Buffer.alloc(16))
+    utimesSync(path, new Date(2026, 11, 10, 22, i), new Date(2026, 11, 10, 22, i))
+    index.archives.push({
+      file, bytes: 16, sha256: null, createdAt: `2026-12-10T14:00:0${i}Z`,
+      sessions: 1, settings: [], workspaces: 0, plugins: 0, totalBytes: 0, location: 'persistent',
+    })
+  })
+  writeFileSync(layout.index, JSON.stringify(index))
+  // another DSH_HOME's archive (or one whose index was lost): never a candidate
+  const foreign = join(shared, 'dshgo-backup-20261210-224023.tar')
+  writeFileSync(foreign, Buffer.alloc(16))
+  utimesSync(foreign, new Date(2026, 11, 10, 22, 40), new Date(2026, 11, 10, 22, 40))
+
+  const res = pruneStores(layout, shared, { keepFull: 2, keepSession: 5 })
+  assert.deepEqual(res.removed, [owned[0]], 'only the owned archive past the limit is removed')
+  assert.ok(existsSync(foreign), 'an unlisted archive in the shared store must survive')
+  assert.ok(existsSync(join(shared, owned[1])) && existsSync(join(shared, owned[2])), 'the newest two stay')
+})
+
+test('a --no-mirror export leaves the shared store untouched', () => {
+  const dir = makeWorkspace('ws-nomirror')
+  const home = workspaceHome('ws-nomirror-home', [dir])
+  const shared = join(ROOT, 'nomirror-shared')
+  rmSync(shared, { recursive: true, force: true })
+  mkdirSync(shared, { recursive: true })
+  const foreign = join(shared, 'dshgo-backup-20261210-224023.tar')
+  writeFileSync(foreign, Buffer.alloc(16))
+
+  const res = cli(['export', '--with', 'workspace', '--workspace', dir, '--settings', 'none', '--no-mirror'],
+    home, { DSHGO_PERSISTENT_DIR: shared })
+  assert.equal(res.ok, true)
+  assert.ok(existsSync(foreign), 'a --no-mirror run must not prune the shared store')
+  assert.deepEqual(readdirSync(shared).filter((name) => name.endsWith('.tar')), [basename(foreign)])
 })
 
 test('export mirrors the archive to shared storage', () => {

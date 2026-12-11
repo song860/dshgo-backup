@@ -533,7 +533,9 @@ async function cmdExport({ options }) {
       totalBytes: manifest.totals.bytes,
       location: persistentPath === null ? 'private' : 'persistent',
     })
-    const pruned = pruneStores(layout, persistentArchivesDir(), retention(options)).removed
+    // Nothing was written to the shared store here, so its copies are still the
+    // durable ones: pruning would delete exactly what this run did not replace.
+    const pruned = options['no-mirror'] === true ? [] : pruneStores(layout, persistentArchivesDir(), retention(options)).removed
 
     const result = {
       archive: persistentPath ?? archivePath,
@@ -1008,7 +1010,7 @@ async function cmdExportSession({ options, positional }) {
       if (publishPortableCli(pluginBundle, dshHome) === null) warnings.push('命令行副本未能发布到共享存储')
       if (pluginBundle !== null && pluginBundle.tarball === null) warnings.push('插件 tgz 未能写入共享存储：App「从本地导入」不可用，仍可用目录方式安装')
     }
-    pruneStores(layout, persistentArchivesDir(), retention(options))
+    if (options['no-mirror'] !== true) pruneStores(layout, persistentArchivesDir(), retention(options))
     const result = {
       archive: persistentPath ?? archivePath,
       exportedTo,
