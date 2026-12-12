@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, symlinkSync, rmSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
-import { SETTINGS, exportSettings, restoreSettings, rollbackSettings } from '../../lib/core/settings.mjs'
+import { SETTINGS, auditSettingContent, exportSettings, restoreSettings, rollbackSettings } from '../../lib/core/settings.mjs'
+const auditModule = { auditSettingContent }
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'backup-settings-'))
@@ -209,4 +210,21 @@ test('unsafe commands remain blocked inside presets', t => {
   f.put(f.dshHome, 'profiles/web/cordis.patch.yml', '- id: x\n  name: x\n  config:\n    presets:\n      odd: { sandbox: read-only, command: bash }\n')
   assert.deepEqual(f.exp(['profile-patch']), [])
   assert.ok(f.report.some((row) => row.action === 'skipped'))
+})
+
+test('URLs in a setting are not mistaken for missing local paths', () => {
+  const { auditSettingContent } = auditModule
+  const entry = { path: 'profiles/web/cordis.patch.yml' }
+  const urlOnly = Buffer.from('baseURL: https://opencode.ai/zen/go/v1\nmodel: x\n')
+  assert.deepEqual(auditSettingContent(entry, urlOnly).warnings, [])
+  // http, ws and a URL with a port and query must be equally quiet
+  const more = Buffer.from([
+    'url: http://127.0.0.1:3111/agentmemory/counts?x=1',
+    'engine: ws://127.0.0.1:49134',
+    'docs: https://iii.dev/docs',
+  ].join('\n'))
+  assert.deepEqual(auditSettingContent(entry, more).warnings, [])
+  // a real missing local path is still reported
+  const mixed = Buffer.from('baseURL: https://opencode.ai/zen/go/v1\nscript: /root/definitely-missing/run.sh\n')
+  assert.deepEqual(auditSettingContent(entry, mixed).warnings, ['引用的路径不存在：/root/definitely-missing/run.sh'])
 })

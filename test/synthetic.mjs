@@ -2584,7 +2584,7 @@ test('--with validates values and conflicts', () => {
   const plugins = cli(['export', '--with', 'plugins', '--no-mirror'], home)
   assert.equal(plugins.ok, true)
   assert.equal(plugins.result.plugins.length, 0)
-  assert.ok(plugins.result.warnings.some((line) => line.includes('没有可备份的原生插件')))
+  assert.ok(plugins.result.warnings.some((line) => line.includes('没有可备份的插件或预设')))
   // no workspace was discovered in a bare home: asking for one must say so
   const bare = join(ROOT, 'ws-none-home')
   rmSync(bare, { recursive: true, force: true })
@@ -3667,11 +3667,12 @@ test('an npm-installed plugin is recorded without its files', () => {
   assert.ok(res.result.warnings.some((line) => line.includes('联网')), 'the network need is stated')
 })
 
-test('official bundles and packages without dshGo are never backed up', () => {
+test('official packages and plain dependencies are skipped, profile bundles are kept', () => {
   const home = freshHome('plug-skip')
   // even with a dshGo block, an official package is out of scope (reinstallable)
   const official = join(ROOT, 'plug-official-src')
   makeNativePlugin(official, { name: '@deepseek-ai/dsh-base', version: '9.9.9', panels: ['official'] })
+  // a preset bundle: loaded by the engine through dsh.profile.bundles, no dshGo
   const cordis = join(ROOT, 'plug-cordis-src')
   rmSync(cordis, { recursive: true, force: true })
   mkdirSync(cordis, { recursive: true })
@@ -3679,19 +3680,66 @@ test('official bundles and packages without dshGo are never backed up', () => {
     name: '@local/dsh-preset-x', version: '1.0.0', dsh: { bundle: { patch: './cordis.patch.yml' } },
   }))
   writeFileSync(join(cordis, 'cordis.patch.yml'), 'patch: x\n')
+  // an ordinary dependency of the profile that is not a bundle and has no dshGo
+  const plain = join(ROOT, 'plug-plain-src')
+  rmSync(plain, { recursive: true, force: true })
+  mkdirSync(plain, { recursive: true })
+  writeFileSync(join(plain, 'package.json'), JSON.stringify({ name: 'plain-lib', version: '2.0.0' }))
   writePluginProfile(home, 'web', {
     dependencies: {
       '@deepseek-ai/dsh-base': `link:${official}`,
       '@local/dsh-preset-x': `link:${cordis}`,
+      'plain-lib': `link:${plain}`,
     },
     bundles: ['@deepseek-ai/dsh-base', '@local/dsh-preset-x'],
   })
 
   const res = cli(['export', '--with', 'plugins', '--no-mirror'], home)
   assert.equal(res.ok, true)
-  assert.equal(res.result.plugins.length, 0)
-  assert.ok(res.result.warnings.some((line) => line.includes('没有可备份的原生插件')))
-  assert.equal(tarMembers(res.result.archive).some((name) => name.startsWith('plugins/')), false)
+  assert.deepEqual(res.result.plugins.map((row) => row.name), ['@local/dsh-preset-x'])
+  const row = res.result.plugins[0]
+  assert.equal(row.kind, 'local')
+  assert.equal(row.bundle, true)
+  assert.equal(row.files, 2, 'package.json and the bundle patch')
+  const entry = archiveManifest(res.result.archive).plugins[0]
+  assert.equal(entry.bundle, true)
+  assert.deepEqual(entry.contributes, { panels: [], sessionActions: [] })
+  const members = tarMembers(res.result.archive)
+  assert.ok(members.includes('plugins/local-dsh-preset-x/package.json'))
+  assert.equal(members.some((name) => name.includes('plain-lib') || name.includes('dsh-base')), false)
+  // the JSON row carries the same flag the human output turns into 预设/扩展包
+  assert.equal(res.result.plugins[0].bundle, true)
+  assert.equal(archiveManifest(res.result.archive).plugins[0].bundle, true)
+})
+
+test('restore --plugins puts a profile bundle back through dsh plugin add', () => {
+  const from = freshHome('plug-bundle-from')
+  const src = join(ROOT, 'plug-bundle-src')
+  rmSync(src, { recursive: true, force: true })
+  mkdirSync(src, { recursive: true })
+  writeFileSync(join(src, 'package.json'), JSON.stringify({
+    name: '@local/preset-chat', version: '1.0.0', dsh: { bundle: { patch: './cordis.patch.yml' } },
+  }, null, 2))
+  writeFileSync(join(src, 'cordis.patch.yml'), '- insert: []\n')
+  writePluginProfile(from, 'web', { dependencies: { '@local/preset-chat': `link:${src}` }, bundles: ['@local/preset-chat'] })
+  const exp = cli(['export', '--with', 'plugins', '--no-mirror'], from)
+  assert.equal(exp.result.plugins.length, 1)
+
+  const home = freshHome('plug-bundle-to')
+  const name = placeArchive(home, exp)
+  const stub = stubDsh()
+  const res = cli(['restore', name, '--plugins', 'auto', '--session', 'none', '--settings', 'none'], home, stub.env)
+  assert.equal(res.ok, true)
+  const target = join(home, 'dsh-go', 'plugins', 'local-preset-chat')
+  assert.ok(existsSync(join(target, 'cordis.patch.yml')), 'bundle source is restored')
+  const calls = stub.calls()
+  assert.equal(calls.length, 1)
+  assert.match(calls[0], /^plugin --profile web add /)
+  assert.ok(calls[0].includes(target))
+  const row = res.result.report.plugins[0]
+  assert.equal(row.action, 'installed')
+  assert.equal(row.name, '@local/preset-chat')
+  assert.equal(row.bundle, true)
 })
 
 test('a plugin missing its bundle patch is packed but marked unrestorable', () => {
@@ -4359,7 +4407,14 @@ test('7.12 plugin data restores after the plugin is in place and keeps a .bak', 
   assert.equal(res.result.report.steps.find((step) => step.id === 'plugin-data').action, 'done')
   assert.equal(res.result.report.pluginData.files, 1)
   const cold = cli(['restore', name, '--with', 'plugins,plugin-data', '--plugins', 'none', '--start-services'], home, { HOME: home })
-  assert.equal(cold.result.report.pluginData.services[0].health, 'timeout')
+  const service = cold.result.report.pluginData.services[0]
+  // the declared command is `node --version`: it prints and exits at once
+  assert.equal(service.health, 'exited')
+  assert.equal(service.started, false)
+  assert.match(service.reason, /退出/)
+  assert.ok(service.logPath.includes('service-local-memory-'), 'the service output is kept in its own log')
+  assert.ok(existsSync(service.logPath), 'the log file exists')
+  assert.ok(cold.result.report.warnings.some((line) => line.includes('服务日志：')), 'the log path is surfaced')
   assert.equal(cold.result.report.outcome.state, 'partial')
   assert.equal(cold.result.report.pluginData.files, 1)
 })

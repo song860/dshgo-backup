@@ -1039,11 +1039,16 @@ assert.ok(detailJson().includes(longReason), 'full failure belongs to details')
 writeFileSync(join(summaryDir, 'status.json'), JSON.stringify({
   id: summaryJob, kind: 'export', state: 'partial', logFile: 'sample.log',
   startedAt: '2100-01-01T00:00:00.000Z', updatedAt: '2100-01-01T00:00:00.000Z',
-  result: { bytes: 2048, sessions: 2, environment: { count: 129 }, warnings: ['插件 reasonix-token-hud-dshgo 是 npm 包（1.0.0-android），只记录版本不打包源码，恢复时需要联网'], settingsSkipped: [{ label: '预设', reason: '未写入' }] },
+  result: {
+    bytes: 2048, sessions: 2, environment: { count: 129 },
+    plugins: [{ name: '@song860/dshgo-backup', bundle: false }, { name: '@local/dsh-chat-preset', bundle: true }],
+    pluginData: { files: 5 },
+    warnings: ['插件 reasonix-token-hud-dshgo 是 npm 包（1.0.0-android），只记录版本不打包源码，恢复时需要联网'], settingsSkipped: [{ label: '预设', reason: '未写入' }],
+  },
 }))
 const exportDetail = JSON.parse(detailJson())
 assert.equal(exportDetail.children[0].tone, 'warn')
-assert.deepEqual(exportDetail.children[1].items, [['归档大小', '2 KB'], ['会话', '2 条'], ['依赖清单', '129 项']])
+assert.deepEqual(exportDetail.children[1].items, [['归档大小', '2 KB'], ['会话', '2 条'], ['插件与预设', '2 个 · 预设/扩展包 1 个'], ['插件数据', '5 个文件'], ['依赖清单', '129 项']])
 const warningLines = exportDetail.children.filter(child => child.type === 'text').map(child => child.text)
 assert.deepEqual(warningLines, ['提示 · 1 条', '· 插件 reasonix-token-hud-dshgo 是 npm 包（1.0.0-android），只记录版本不打包源码，恢复时需要联网'])
 assert.ok(warningLines.every(line => !line.includes('…')), 'warnings show the full text')

@@ -3,7 +3,7 @@
 [![ci](https://github.com/song860/dshgo-backup/actions/workflows/ci.yml/badge.svg)](https://github.com/song860/dshgo-backup/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/@song860/dshgo-backup)](https://www.npmjs.com/package/@song860/dshgo-backup)
 
-DSH Go 的原生备份插件：把**会话**、**主机侧设置**、**工作区文件**、**原生插件**与**插件数据**写进同一个归档。
+DSH Go 的原生备份插件：把**会话**、**主机侧设置**、**工作区文件**、**插件与预设**和**插件数据**写进同一个归档。
 重装 App、换机或误删之后装回来，再按需恢复。核心是一个独立的命令行工具，面板只是它的界面——
 **不装插件也能用命令行**，装插件则可以在 App 里点。
 
@@ -50,8 +50,8 @@ node bin/dshgo-backup.mjs restore <归档> --all
 ## 文档地图
 
 - 装与用：[安装](#安装) · [常见问题](#常见问题) · [用在哪](#用在哪) · [备份范围](#备份范围) · [备份在哪](#备份在哪)
-- 备份细节：[附件](#备份附件) · [依赖清单](#备份与核对依赖) · [工作区](#备份工作区文件) · [原生插件](#备份原生插件) · [插件数据](#备份与恢复插件数据)
-- 恢复：[重装后怎么恢复](#重装-app-之后怎么恢复) · [恢复行为](#恢复行为) · [恢复插件](#恢复原生插件) · [恢复工作区](#恢复工作区文件) · [回滚](#回滚这次恢复)
+- 备份细节：[附件](#备份附件) · [依赖清单](#备份与核对依赖) · [工作区](#备份工作区文件) · [插件与预设](#备份插件与预设) · [插件数据](#备份与恢复插件数据)
+- 恢复：[重装后怎么恢复](#重装-app-之后怎么恢复) · [恢复行为](#恢复行为) · [恢复插件](#恢复插件与预设) · [恢复工作区](#恢复工作区文件) · [回滚](#回滚这次恢复)
 - 排错与边界：[版本不匹配怎么办](#版本不匹配怎么办) · [已知限制](#已知限制) · [隐私](#隐私) · [反馈与贡献](#反馈与贡献)
 
 ## 常见问题
@@ -167,7 +167,7 @@ dsh plugin --profile web remove @song860/dshgo-backup
 | 个人偏好 | `~/.agents/AGENTS.md`、`AGENTS.local.md`；恢复时需单独确认 |
 | 引擎配置 | 模型渠道、`insert`、自定义预设与 MCP 定义；按黑名单移除已知凭据，新字段默认保留，可能包含未识别的敏感信息。恢复需 `--allow-engine` |
 | 工作区 | 发现的全部工作区文件（排除 `node_modules` 与缓存；疑似敏感文件默认跳过） |
-| 插件 | 已登记的原生插件源码；本备份插件自身总会附带 |
+| 插件 | 已登记的插件与预设源码；本备份插件自身总会附带 |
 | 插件数据 | 插件在 `package.json` 里声明的数据目录（见「插件数据」）；需先勾选「插件」 |
 | 附件 | 所选会话引用的图片和文件（见「备份附件」） |
 | 依赖清单 | apt 手动安装包、npm 全局包、pip 固定版本清单；面板全部恢复时补装缺失项 |
@@ -241,7 +241,9 @@ node bin/dshgo-backup.mjs restore <已导入归档> --with environment --install
   正常镜像/私有 registry 的来源元数据不会阻挡固定版本包；本地链接、可编辑安装或非固定版本条目单独跳过并计数，其余正常依赖继续处理，不保存原始来源。
 - 已安装的包只报告版本差异；node、npm、pnpm、corepack、pip、setuptools、wheel、dsh 等基础包跳过安装。
   缺少版本或包管理器探测失败时不安装相关项目；每条命令有超时与输出上限，错误逐项记录。
-- 不自动执行 `apt-get update`。固定版本不可用时报告失败，更新索引或选择其他版本需另行决定。
+- 不默认执行 `apt-get update`；只有 apt 报「找不到包」时才自动更新一次索引（0.2.9 起，约 40 MB，
+  同一次任务不重复更新）并重试该项，面板会写明是否更新过。失败原因归为索引过期、网络不可用、
+  空间不足、权限不足或包/版本不存在，原始报错不写入报告。
   安装会联网并可能执行软件包脚本；已安装依赖不会随恢复回滚自动卸载。
 
 ## 备份工作区文件
@@ -279,7 +281,7 @@ node bin/dshgo-backup.mjs export --with workspace --workspace /path/to/project-a
 - **恢复**（0.1.20 起）：`restore <归档> --workspace all` 把工作区写回磁盘，规则见下一节
   「恢复工作区文件」。`--all` 表示工作区 → 会话 → 默认设置 → 插件一次做完。
 
-## 备份原生插件
+## 备份插件与预设
 
 插件源码不在默认备份范围内，需要显式开启：
 
@@ -288,9 +290,11 @@ node bin/dshgo-backup.mjs export --with plugins                     # 只要插�
 node bin/dshgo-backup.mjs export --with sessions,workspace,plugins  # 会话 + 设置 + 工作区 + 插件
 ```
 
-- **只备份已登记的原生插件**：`profiles/<profile>/package.json` 的 `dependencies` 与
-  `dsh.profile.bundles` 里登记、`package.json` 带 `dshGo` 字段、且不是官方包
-  （`@deepseek-ai/*`、`dsh-go-bridge`）。`dsh-go/plugins/` 下没登记的旧副本会在报告里列出名字，
+- **只备份已登记的插件与预设**：`profiles/<profile>/package.json` 的 `dependencies` 与
+  `dsh.profile.bundles` 里登记、且不是官方包（`@deepseek-ai/*`、`dsh-go-bridge`）。
+  其中带 `dshGo` 的是原生插件；通过 `dsh.bundle.patch` 加载、没有 `dshGo` 的是预设/扩展包
+  （0.2.9 起一并备份，如 chat 预设、主题），它在归档里标记 `bundle: true`，恢复时同样调用
+  `dsh plugin add` 写回 profile 登记。`dsh-go/plugins/` 下没登记的旧副本会在报告里列出名字，
   但不会打包——它们可能与已安装插件使用相同的面板 id。
 - **两种来源**：
   - 本地源码（依赖值是 `link:` / `file:`，或源码就在 `dsh-go/plugins/`）：整个目录进包；
@@ -331,21 +335,26 @@ node bin/dshgo-backup.mjs restore <归档> --with plugins,plugin-data --plugins 
 
 - 只收 `$HOME` 下、声明过的目录；拒绝符号链接、`/proc`、`/sdcard` 等路径。`exclude` 是相对前缀，
   `secretPaths` 里的文件或目录整体跳过，不进入归档、清单或报告。
+- 路径按当前用户的 `HOME` 展开，`--dsh-home` 只改 DSH_HOME，不会改 `~`。在测试目录验证恢复时请同时设
+  `HOME`，否则数据会写回真实用户目录（已有目录会先改名为 `.bak-<时间>`）。
 - 单个插件的数据上限默认 **200 MB**，`--plugin-data-max-bytes` 可调整；超限只跳过这个插件并记为
   `partial`，不影响其他内容。数据越大，归档和恢复都越慢。
 - 恢复发生在插件安装**之后**：只恢复已安装插件的声明目录；目标已存在时先改名为 `.bak-<时间>` 再写入，
   失败会尝试把旧目录还原。插件没装上时这一项直接跳过并说明。
 - `npmGlobal` 可写包名或 `包名@精确版本`。0.2.3 起，备份插件数据时记录实际安装的全局版本；恢复只按目标插件仍声明的包名匹配，优先使用归档记录，旧归档或未查到版本时回退到声明版本。两者都没有就跳过并提示。已装不同版本不替换。
 - AgentMemory 本地文件库建议先停服再备份和恢复。标准目录里的服务密钥、运行二进制和 Compose 运行状态不打包，首次启动可能联网重新下载组件。在线写入时不保证快照一致。
-- 默认只预览；确认后加 `--install-plugin-deps` 才按精确版本安装缺失包。服务只在
-  `--start-services` 时启动，并按声明的本机健康 URL 轮询；超时只报告，不回滚数据。
+- 默认只预览；确认后加 `--install-plugin-deps` 才按精确版本安装缺失包。安装后会重新核对
+  npm 全局列表，没真正登记为已安装的包标记为失败，不会出现「状态缺失但写着已安装」。
+  服务只在 `--start-services` 时启动，并按声明的本机健康 URL 轮询；进程一退出立即报告，
+  启动输出写入 `$DSH_HOME/dsh-go-backup/logs/service-<插件>-<任务>.log`，失败时给出归类原因和该路径。
+  超时只报告，不回滚数据。
 - `agentmemory` 的配置放在 `~/.agentmemory/.env`，可能含 provider key，所以示例把它和 `secret`
   一起排除。归档仍不加密，分享前请人工检查。
 - 归档结构：`plugin-data/<safeName>/<目录序号>/…`；manifest 的 `pluginData` 记录插件、可移植路径
   （`~/...`）、文件数和字节数。需要 0.2.0 或更新版本恢复。
 - 回滚不撤销插件数据：目标目录旁的 `.bak-<时间>` 需手动处理，已安装的 npm 包不卸载。
 
-## 恢复原生插件
+## 恢复插件与预设
 
 插件不在默认恢复范围内：普通的 `restore` 不会安装插件，`--all` 会一并安装（见下）。
 安装插件会替换运行中的代码，因此单点「恢复插件」时仍要逐项确认。
@@ -356,6 +365,7 @@ node bin/dshgo-backup.mjs restore <归档> --plugins <包名> --session none --s
 ```
 
 - **安装位置**：`$DSH_HOME/dsh-go/plugins/<safeName>`，然后 `dsh plugin --profile <profile> add <目录>`。
+  预设/扩展包（`bundle: true`）走同一条路径，由 `dsh plugin add` 写回 profile 的 `dsh.profile.bundles`。
   `profile` 取归档里第一个本机存在的 profile；都不存在就按记录的名字首次初始化。安装完成后**需要重启引擎**才会加载。
 - **同名冲突默认跳过**：目标目录已存在、或 profile 已经登记该包时只报告而不修改
   （`dsh plugin add` 对同名包是静默重链，不会报错）。`--force` 会先把旧目录改名成

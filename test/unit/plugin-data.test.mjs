@@ -6,7 +6,9 @@ import { join } from 'node:path'
 import {
   assertPluginDataManifest, collectPluginData, installNpmGlobals, npmGlobalRows,
   parsePluginDataDeclaration, resolveDeclaredPath, restorePluginData, startPluginService, pluginNpmPlan,
+  serviceFailureHint,
 } from '../../lib/core/plugin-data.mjs'
+import { EventEmitter } from 'node:events'
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), `dshgo-pdata-${process.pid}-`))
@@ -153,18 +155,56 @@ test('restore only declared names at observed versions, fallback for old archive
   }
 }))
 
-test('missing npm global packages are installed by exact version through argv', () => {
+test('missing npm global packages are installed by exact version through argv, then re-probed', () => {
   const calls = []
   const run = (command, args) => {
     calls.push([command, ...args])
-    if (args[0] === 'ls') return { status: 0, stdout: JSON.stringify({ dependencies: {} }) }
+    if (args[0] === 'ls') {
+      const installed = calls.filter((call) => call[1] === 'install').length > 0
+      const dependencies = installed ? { '@agentmemory/agentmemory': { version: '0.9.34' } } : {}
+      return { status: 0, stdout: JSON.stringify({ dependencies }) }
+    }
     return { status: 0, stdout: 'ok' }
   }
   const checked = npmGlobalRows([{ name: '@agentmemory/agentmemory', version: '0.9.34' }], { run })
   assert.equal(checked.rows[0].status, 'missing')
   const installed = installNpmGlobals(checked.rows, { run })
   assert.equal(installed.installed, 1)
-  assert.deepEqual(calls.at(-1), ['npm', 'install', '-g', '@agentmemory/agentmemory@0.9.34'])
+  assert.equal(installed.failed, 0)
+  assert.deepEqual(calls.at(-1), ['npm', 'ls', '-g', '--depth=0', '--json'])
+  assert.equal(calls.filter((call) => call[1] === 'install').length, 1, 'one install, one confirmation probe')
+  const row = installed.results[0]
+  assert.equal(row.action, 'installed')
+  assert.equal(row.status, 'installed')
+  assert.equal(row.current, '0.9.34')
+  assert.equal(row.error, null)
+})
+
+test('an install that never shows up in the global list is reported as failed, not installed', () => {
+  const run = (command, args) => {
+    if (args[0] === 'ls') return { status: 0, stdout: JSON.stringify({ dependencies: {} }) }
+    return { status: 0, stdout: 'added 1 package' }
+  }
+  const checked = npmGlobalRows([{ name: '@agentmemory/agentmemory', version: '0.9.34' }], { run })
+  const installed = installNpmGlobals(checked.rows, { run })
+  assert.equal(installed.installed, 0)
+  assert.equal(installed.failed, 1)
+  assert.equal(installed.results[0].action, 'failed')
+  assert.equal(installed.results[0].error, 'not-registered')
+  assert.equal(installed.results[0].status, 'missing')
+})
+
+test('an install that lands on another version is reported as a mismatch', () => {
+  const run = (command, args) => {
+    if (args[0] === 'ls') {
+      return { status: 0, stdout: JSON.stringify({ dependencies: { '@agentmemory/agentmemory': { version: '0.9.35' } } }) }
+    }
+    return { status: 0, stdout: 'ok' }
+  }
+  const checked = npmGlobalRows([{ name: '@agentmemory/agentmemory', version: '0.9.34' }], { run })
+  // the pre-check already sees a different version, so nothing is installed
+  assert.equal(checked.rows[0].status, 'different')
+  assert.equal(installNpmGlobals(checked.rows, { run }).installed, 0)
 })
 
 test('an installed but different npm version is reported, never replaced', () => {
@@ -191,6 +231,57 @@ test('service health timeout is reported, not thrown', async () => {
   )
   assert.equal(result.ok, false)
   assert.equal(result.health, 'timeout')
+})
+
+test('the service log tail is classified into a cause instead of a bare timeout', async () => {
+  const dir = mkdtempSync(join(tmpdir(), `dshgo-svc-${process.pid}-`))
+  const logPath = join(dir, 'service.log')
+  writeFileSync(logPath, 'agentmemory: curl: not found. Cannot auto-install iii-engine.\n')
+  let clock = 0
+  const result = await startPluginService(
+    { start: ['agentmemory'], health: 'http://127.0.0.1:3111/agentmemory/livez', timeoutMs: 1000 },
+    {
+      spawnImpl: () => ({ unref() {} }),
+      fetchImpl: async () => { throw new Error('down') },
+      sleep: async (ms) => { clock += ms },
+      now: () => clock,
+      logPath,
+    },
+  )
+  assert.equal(result.ok, false)
+  assert.equal(result.health, 'timeout')
+  assert.equal(result.logPath, logPath)
+  assert.match(result.detail, /curl/)
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test('a service that exits before its health check returns at once and says so', async () => {
+  const child = new EventEmitter()
+  child.unref = () => {}
+  child.pid = 4242
+  child.kill = () => {}
+  const result = await startPluginService(
+    { start: ['agentmemory'], health: 'http://127.0.0.1:3111/agentmemory/livez', timeoutMs: 60_000 },
+    {
+      spawnImpl: () => { setImmediate(() => child.emit('exit', 1)); return child },
+      fetchImpl: async () => { throw new Error('down') },
+      sleep: async () => { await new Promise((done) => setImmediate(done)) },
+      now: () => Date.now(),
+    },
+  )
+  assert.equal(result.ok, false)
+  assert.equal(result.health, 'exited')
+  assert.equal(result.exitCode, 1)
+  assert.match(result.reason, /退出/)
+})
+
+test('serviceFailureHint only recognizes known causes', () => {
+  assert.match(serviceFailureHint('curl: not found'), /curl/)
+  assert.match(serviceFailureHint('Cannot find module \'@agentmemory/x\''), /依赖/)
+  assert.match(serviceFailureHint('Error: listen EADDRINUSE: address already in use'), /端口/)
+  assert.match(serviceFailureHint('agentmemory needs iii-engine v0.25.1'), /iii-engine/)
+  assert.equal(serviceFailureHint('something entirely unexpected'), null)
+  assert.equal(serviceFailureHint(''), null)
 })
 
 test('service health success is reported after a failed first probe', async () => {

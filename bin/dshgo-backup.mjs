@@ -15,7 +15,7 @@ import { MAX_MANIFEST_BYTES, assertManifest, createManifest, finalizeManifest, s
 import { bundleDigest, bundleMetadata, copyPluginBundle, looksLikePlugin, packPluginTarball } from '../lib/core/plugin.mjs'
 import { SETTINGS, SETTING_BY_KEY, exportSettings, restoreSettings, rollbackSettingSnapshot, settingsForRestore, settingsForExport } from '../lib/core/settings.mjs'
 import { SCAN_DEFAULTS, WORKSPACE_MAX_BYTES, WORKSPACE_MAX_FILE_BYTES, WORKSPACE_MAX_FILES, WORKSPACE_SKIP_LIMIT, checkEntryBudget, checkWorkspaceLimits, collectWorkspaceFiles, copyWorkspaceFiles, describeSkipCounts, discoverWorkspaces, isProblemReason, planWorkspaceTarget, restorableWorkspaceTarget, restoreWorkspaceFiles, rollbackWorkspaces, selectWorkspacesForRestore, spaceNeeds } from '../lib/core/workspace.mjs'
-import { allocateSafeName, collectPluginFiles, copyPluginPlan, describePluginSkips, discoverNativePlugins } from '../lib/core/plugins.mjs'
+import { allocateSafeName, collectPluginFiles, copyPluginPlan, describePluginSkips, discoverNativePlugins, safePluginName } from '../lib/core/plugins.mjs'
 import { checkStagedPlugin, chooseProfile, copyStagedPlugin, describePluginResult, planPluginTarget, pluginTargetPath, registeredPlugins, rollbackPluginInstall, runDshPlugin, satisfiesDshRange, saveProfileState, selectPluginsForRestore } from '../lib/core/plugin-restore.mjs'
 import { acquireLock, createJob, ensureLayout, errorSummary, latestStatus, readStatus, releaseLock, runningStatus, writeStatus } from '../lib/core/job.mjs'
 import { collectEnvironment, validateEnvironment, planEnvironment, installEnvironment } from '../lib/core/env.mjs'
@@ -774,7 +774,7 @@ function exportPlugins({ dshHome, layout, job, staging, options, manifest, warni
   const discovery = discoverNativePlugins({ dshHome })
   for (const warning of discovery.warnings) warnings.push(warning)
   if (discovery.plugins.length === 0) {
-    warnings.push('没有可备份的原生插件：只备份 profile 登记过、带 dshGo 的非官方插件')
+    warnings.push('没有可备份的插件或预设：只备份 profile 登记过的非官方插件与预设')
     return { results: [], entryCount: 0, problemSkips: 0, plugins: [] }
   }
 
@@ -894,6 +894,7 @@ function exportPlugins({ dshHome, layout, job, staging, options, manifest, warni
     }
     if (plugin.engines !== null) entry.engines = plugin.engines
     if (plugin.kind === 'local') entry.sourcePath = plugin.sourcePath
+    if (plugin.bundle === true) entry.bundle = true
     if (plugin.problem !== null) entry.problem = plugin.problem
     manifest.plugins.push(entry)
     results.push({
@@ -905,6 +906,7 @@ function exportPlugins({ dshHome, layout, job, staging, options, manifest, warni
       bytes: copied.bytes,
       restorable: plugin.restorable,
       problem: plugin.problem,
+      ...(plugin.bundle === true ? { bundle: true } : {}),
     })
   }
   return { results, entryCount: totals.files + totals.dirs, problemSkips, plugins: assigned }
@@ -1943,6 +1945,7 @@ function restorePluginSelection({ dshHome, layout, job, manifest, verified, opti
       safeName: entry.safeName,
       version: entry.version ?? null,
       kind: entry.kind === 'npm' ? 'npm' : 'local',
+      bundle: entry.bundle === true,
       profile: null,
       targetPath: null,
       backupPath: null,
@@ -2202,13 +2205,18 @@ async function restorePluginDataSelection({ dshHome, layout, job, manifest, veri
       if (declaration.service === null) continue
       writeStatus(layout, job.id, { phase: 'start-service', detail: name })
       let result
+      const logPath = join(layout.logs, `service-${safePluginName(name) ?? 'plugin'}-${job.id}.log`)
       try {
-        result = await startPluginService(declaration.service)
+        result = await startPluginService(declaration.service, { logPath })
       } catch (error) {
-        result = { ok: false, reason: error.message }
+        result = { ok: false, reason: error.message, logPath }
       }
       services.push({ plugin: name, ...result })
-      if (!result.ok) warnings.push(`插件服务未就绪：${name}（${result.reason ?? '未知原因'}）`)
+      if (!result.ok) {
+        const why = result.detail ? `${result.reason ?? '未就绪'}：${result.detail}` : (result.reason ?? '未知原因')
+        warnings.push(`插件服务未就绪：${name}（${why}）`)
+        if (typeof result.logPath === 'string') warnings.push(`服务日志：${result.logPath}`)
+      }
     }
   }
 
@@ -3285,11 +3293,12 @@ function printHuman(command, result) {
       }
     }
     if (value.plugins?.length) {
-      console.log(`  插件：${value.plugins.length} 个，${value.pluginFiles} 文件 ${human(value.pluginBytes)}`)
+      console.log(`  插件与预设：${value.plugins.length} 个，${value.pluginFiles} 文件 ${human(value.pluginBytes)}`)
       for (const item of value.plugins) {
         const how = item.kind === 'npm' ? 'npm，恢复时联网' : '本地源码'
+        const kind = item.bundle === true ? '预设/扩展包' : '原生插件'
         const note = item.restorable === false ? `，不可直接恢复：${item.problem ?? '未知原因'}` : ''
-        console.log(`    ${item.name}@${item.version ?? '未知'}（${how}，${item.files} 文件）${note}`)
+        console.log(`    ${item.name}@${item.version ?? '未知'}（${kind}，${how}，${item.files} 文件）${note}`)
       }
     }
     if (value.attachments?.count > 0 || value.attachments?.missing > 0) {
@@ -3360,10 +3369,11 @@ function printHuman(command, result) {
     for (const item of value.report.plugins ?? []) {
       if (item.action === 'installed') {
         const how = item.kind === 'npm' ? 'npm' : '本地源码'
+        const kind = item.bundle === true ? '预设/扩展包' : '插件'
         const backup = item.backupPath === null ? '' : `，旧目录备份在 ${item.backupPath}`
-        console.log(`  插件 ${describePluginResult(item)} 已装回（${how}，profile ${item.profile}，${item.files} 文件${backup}）`)
+        console.log(`  ${kind} ${describePluginResult(item)} 已装回（${how}，profile ${item.profile}，${item.files} 文件${backup}）`)
       } else {
-        console.log(`  插件 ${describePluginResult(item)}`)
+        console.log(`  ${item.bundle === true ? '预设/扩展包' : '插件'} ${describePluginResult(item)}`)
       }
     }
     if (value.summary?.restored) console.log(`  设置已恢复 ${value.summary.restored} 项`)
@@ -3426,7 +3436,7 @@ function printHuman(command, result) {
     console.log(`会话 ${value.sessions} 个，${human(value.sessionBytes)}，编码 ${value.compression}`)
     console.log(`可备份工作区 ${value.workspaces} 个`)
     for (const path of value.workspacePaths ?? []) console.log(`  ${path}`)
-    console.log(`可备份原生插件 ${value.plugins} 个`)
+    console.log(`可备份插件与预设 ${value.plugins} 个`)
     for (const name of value.pluginNames ?? []) console.log(`  ${name}`)
     console.log(`私有备份目录：${value.paths.archives}`)
     return

@@ -215,3 +215,131 @@ test('install revalidates untrusted plan entries and never installs on failed pr
   assert.deepEqual(calls.map(({ command }) => command), ['npm', 'python3'])
   assert.equal(JSON.stringify(result).includes('SECRET'), false)
 })
+
+// --- package-index bootstrap ------------------------------------------------
+
+const aptPlan = (list) => planEnvironment({ ...empty(), apt: list }, empty())
+const failed = (stderr) => ({ status: 100, stdout: '', stderr })
+
+test('an apt index error triggers exactly one apt-get update, then the package is retried', () => {
+  const calls = []
+  let attempts = 0
+  const run = (command, args, options) => {
+    calls.push({ command, args, options })
+    if (command === 'apt-get' && args[0] === 'update') return ok('Fetched 39.1 MB')
+    attempts++
+    return attempts === 1 ? failed('E: Unable to locate package curl') : ok('')
+  }
+  const result = installEnvironment(aptPlan([{ name: 'curl', version: '1:7.0-1' }]), { dryRun: false, run })
+  assert.deepEqual(calls.map(({ command, args }) => [command, args]), [
+    ['apt-get', ['install', '-y', 'curl=1:7.0-1']],
+    ['apt-get', ['update']],
+    ['apt-get', ['install', '-y', 'curl=1:7.0-1']],
+  ])
+  assert.deepEqual(calls[1].options.stdio, ['ignore', 'pipe', 'pipe'])
+  assert.equal(calls[1].options.shell, false)
+  assert.equal(result.installed, 1)
+  assert.equal(result.failed, 0)
+  assert.equal(result.commands.length, 1, 'the retry is not a second planned command')
+  assert.deepEqual(result.results[0].status, 'installed')
+  assert.deepEqual(result.aptIndex, { attempted: true, updated: true, error: null })
+})
+
+test('a version that no longer matches the index is retried after the update too', () => {
+  const calls = []
+  let attempts = 0
+  const run = (command, args) => {
+    calls.push([command, ...args])
+    if (args[0] === 'update') return ok('')
+    attempts++
+    return attempts === 1 ? failed("E: Version '8.5.0-2ubuntu10.16' for 'curl' was not found") : ok('')
+  }
+  const result = installEnvironment(aptPlan([{ name: 'curl', version: '8.5.0-2ubuntu10.16' }]), { dryRun: false, run })
+  assert.deepEqual(calls, [
+    ['apt-get', 'install', '-y', 'curl=8.5.0-2ubuntu10.16'],
+    ['apt-get', 'update'],
+    ['apt-get', 'install', '-y', 'curl=8.5.0-2ubuntu10.16'],
+  ])
+  assert.equal(result.installed, 1)
+})
+
+test('at most one index update per run; every index failure is retried once after it', () => {
+  const calls = []
+  const run = (command, args) => {
+    calls.push([command, ...args])
+    if (args[0] === 'update') return ok('')
+    return failed('E: Unable to locate package something')
+  }
+  const result = installEnvironment(aptPlan([
+    { name: 'curl', version: '1:7.0-1' }, { name: 'git', version: '1:2.39.5-1' },
+  ]), { dryRun: false, run })
+  assert.deepEqual(calls, [
+    ['apt-get', 'install', '-y', 'curl=1:7.0-1'],
+    ['apt-get', 'update'],
+    ['apt-get', 'install', '-y', 'curl=1:7.0-1'],
+    ['apt-get', 'install', '-y', 'git=1:2.39.5-1'],
+    ['apt-get', 'install', '-y', 'git=1:2.39.5-1'],
+  ])
+  assert.equal(result.failed, 2)
+  assert.equal(result.results.every((row) => row.detail === '找不到包，索引可能过期'), true)
+})
+
+test('a failure that is not about the index is reported with a reason and never updates', () => {
+  const calls = []
+  const cases = [
+    ['E: Could not resolve archive.ubuntu.com', '网络不可用'],
+    ['E: No space left on device', '磁盘空间不足'],
+    ['E: Could not open lock file - permission denied', '权限不足'],
+    ['E: something odd happened', '命令执行失败'],
+  ]
+  for (const [stderr, detail] of cases) {
+    calls.length = 0
+    const result = installEnvironment(aptPlan([{ name: 'curl', version: '1:7.0-1' }]), {
+      dryRun: false, run: (command, args) => { calls.push([command, ...args]); return failed(stderr) },
+    })
+    assert.equal(calls.length, 1)
+    assert.equal(result.failed, 1)
+    assert.equal(result.results[0].detail, detail)
+    assert.equal(result.aptIndex.attempted, false)
+    assert.equal(JSON.stringify(result).includes('SECRET'), false)
+    assert.equal(JSON.stringify(result).includes('archive.ubuntu.com'), false, 'raw output never leaves')
+  }
+})
+
+test('a failed index update is reported and does not stop the remaining installs', () => {
+  const calls = []
+  const run = (command, args) => {
+    calls.push([command, ...args])
+    if (args[0] === 'update') return failed('E: Temporary failure resolving ports.ubuntu.com')
+    return failed('E: Unable to locate package curl')
+  }
+  const result = installEnvironment(aptPlan([{ name: 'curl', version: '1:7.0-1' }]), { dryRun: false, run })
+  assert.equal(calls.length, 2)
+  assert.equal(result.failed, 1)
+  assert.deepEqual(result.aptIndex, { attempted: true, updated: false, error: 'update-failed' })
+  assert.equal(result.results[0].detail, '找不到包，索引可能过期')
+})
+
+test('npm and pip failures carry their own reason without echoing the command output', () => {
+  const cases = [
+    ['npm', [{ name: '@scope/tool', version: '1.2.3' }], 'npm ERR! code E404', 'npm 上找不到这个包或版本'],
+    ['npm', [{ name: 'tool', version: '1.2.3' }], 'npm ERR! code ERESOLVE', '依赖版本冲突'],
+    ['npm', [{ name: 'tool', version: '1.2.3' }], 'npm ERR! code ETIMEDOUT', '网络不可用'],
+    ['pip', [{ name: 'pkg', version: '1.0' }], 'ERROR: No matching distribution found for pkg', 'pip 上找不到这个版本'],
+    ['pip', [{ name: 'pkg', version: '1.0' }], 'ERROR: Could not find a version that satisfies the requirement', 'pip 上找不到这个版本'],
+  ]
+  for (const [manager, list, stderr, detail] of cases) {
+    const plan = planEnvironment({ ...empty(), [manager]: list }, empty())
+    const result = installEnvironment(plan, { dryRun: false, run: () => failed(stderr) })
+    assert.equal(result.results[0].detail, detail)
+    assert.equal(JSON.stringify(result).includes('npm ERR'), false)
+  }
+})
+
+test('a dry run never touches the index even when the plan could need it', () => {
+  const plan = aptPlan([{ name: 'curl', version: '1:7.0-1' }])
+  const result = installEnvironment(plan, { dryRun: true, run: () => { throw new Error('must not run') } })
+  assert.deepEqual(result.aptIndex, { attempted: false, updated: false, error: null })
+  assert.equal(result.commands.length, 1)
+  assert.equal(result.results[0].status, 'dry-run')
+})
