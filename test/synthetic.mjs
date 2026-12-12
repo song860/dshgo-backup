@@ -3,15 +3,17 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs'
-import { basename, dirname, join } from 'node:path'
+import { createRequire } from 'node:module'
+import { appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { encodeLog, decodeLog } from '../lib/core/session.mjs'
+import { DELIVERY, HISTORICAL_DELIVERY, loadSessionEngine } from '../lib/core/session-rewrite.mjs'
 import { latestStatus } from '../lib/core/job.mjs'
 import { FORMAT_VERSION, backupLayout, projectKey, encodeSegment, defaultPersistentRoot, displayPath } from '../lib/core/paths.mjs'
 import { MAX_BUFFER, MAX_ENTRIES, archiveRootsFor, verifyArchiveShape } from '../lib/core/archive.mjs'
-import { ALLOWED_PREFIXES, ARCHIVE_ROOTS, MAX_MANIFEST_BYTES, assertManifest, createManifest, finalizeManifest, isAllowedPath, prefixesForVersion, rootsForVersion, serializeManifest } from '../lib/core/manifest.mjs'
+import { ALLOWED_PREFIXES, ARCHIVE_ROOTS, MAX_MANIFEST_BYTES, assertManifest, createManifest, finalizeManifest, isAllowedPath, prefixesForVersion, rootFilesForVersion, rootsForVersion, serializeManifest } from '../lib/core/manifest.mjs'
 import { pruneStores, rebuildIndex, scanArchiveDir, sidecarSummary } from '../lib/core/report.mjs'
 import { WORKSPACE_MAX_BYTES, WORKSPACE_MAX_FILES, checkEntryBudget, checkWorkspaceLimits, collectWorkspaceFiles, discoverWorkspaces, matchesSensitiveName, placeWorkspace, planWorkspaceTarget, restorableWorkspaceTarget, restoreWorkspaceFiles, selectWorkspacesForRestore, spaceNeeds } from '../lib/core/workspace.mjs'
 import { allocateSafeName, collectPluginFiles, pluginBundleProblem, safePluginName } from '../lib/core/plugins.mjs'
@@ -22,6 +24,9 @@ const SOURCE_PLUGIN = fileURLToPath(new URL('..', import.meta.url))
 // never touch the real /sdcard during tests
 process.env.DSHGO_PERSISTENT_DIR = join(tmpdir(), `dshgo-persistent-${process.pid}`)
 const ROOT = join(tmpdir(), `dshgo-backup-test-${process.pid}`)
+// All child processes, including reduced runtime copies, get synthetic personal preferences.
+process.env.HOME = join(ROOT, 'user-home')
+mkdirSync(process.env.HOME, { recursive: true })
 const SRC = join(ROOT, 'src')
 const DST = join(ROOT, 'dst')
 const CWD = '/tmp'
@@ -54,6 +59,7 @@ async function testAsync(name, fn) {
 function cli(args, dshHome, extraEnv = {}) {
   const out = execFileSync(process.execPath, [CLI, ...args, '--dsh-home', dshHome, '--json'], {
     encoding: 'utf8',
+    stdio: 'pipe',
     env: { ...process.env, DSHGO_PERSISTENT_DIR: process.env.DSHGO_PERSISTENT_DIR, ...extraEnv },
   })
   return JSON.parse(out)
@@ -199,6 +205,7 @@ function makeNativePlugin(dir, {
   patch = './cordis.patch.yml',
   writePatch = true,
   dependencies,
+  backup,
   enginesDsh = '>=0.2.1-rc.2 <0.3.0-0',
 } = {}) {
   rmSync(dir, { recursive: true, force: true })
@@ -222,6 +229,7 @@ function makeNativePlugin(dir, {
     },
   }
   if (dependencies !== undefined) pkg.dependencies = dependencies
+  if (backup !== undefined) pkg.dshGo.backup = backup
   writeFileSync(join(dir, 'package.json'), JSON.stringify(pkg, null, 2))
   writeFileSync(join(dir, 'lib', 'index.js'), `export const name = ${JSON.stringify(name)}\n`)
   if (writePatch) writeFileSync(join(dir, 'cordis.patch.yml'), 'patch: "1.0.0"\n')
@@ -268,14 +276,43 @@ function listRestored(home) {
 }
 
 rmSync(ROOT, { recursive: true, force: true })
+const ENV_BIN = join(ROOT, 'env-bin')
+mkdirSync(ENV_BIN, { recursive: true })
+const ENV_LOG = join(ROOT, 'env-install.log')
+for (const command of ['apt-mark', 'dpkg-query', 'apt-get', 'npm', 'python3']) {
+  writeFileSync(join(ENV_BIN, command), String.raw`#!${process.execPath}
+const fs = require('node:fs'); const args = process.argv.slice(2);
+const target = process.env.DSHGO_ENV_TARGET === '1';
+if (args.includes('install')) {
+  fs.appendFileSync(${JSON.stringify(ENV_LOG)}, JSON.stringify([${JSON.stringify(command)}, ...args]) + '\n');
+  process.exit(process.env.DSHGO_ENV_INSTALL_FAIL === '1' ? 1 : 0);
+}
+if (process.env.DSHGO_ENV_PROBE_FAIL === ${JSON.stringify(command)}) process.exit(1);
+const outputs = {
+  'apt-mark': 'curl\n',
+  'dpkg-query': target ? 'curl\t7.0\tinstalled\nauto-lib\t1.0\tinstalled\n' : 'curl\t8.0\tinstalled\nauto-lib\t1.0\tinstalled\n',
+  npm: JSON.stringify({dependencies: target ? {} : {'demo-tool': {version:'1.2.3'}, npm: {version:'10.0.0'}}}),
+  python3: target ? '' : 'Demo_Lib==2.0\n',
+};
+process.stdout.write(outputs[${JSON.stringify(command)}] || '');
+`)
+  chmodSync(join(ENV_BIN, command), 0o755)
+}
+process.env.PATH = `${ENV_BIN}:${process.env.PATH}`
+
 for (const home of [SRC, DST]) {
   mkdirSync(join(home, 'sessions'), { recursive: true })
   mkdirSync(join(home, 'dsh-go'), { recursive: true })
 }
 
-const events = (n, tag) => Array.from({ length: n }, (_, i) => JSON.stringify({ type: 'user/message', seq: i + 1, tag }))
+const events = (n, tag) => Array.from({ length: n }, (_, seq) => JSON.stringify({
+  type: 'user/message', seq, time: 1796000000000 + seq, surfaceOp: 'append',
+  data: { id: `${tag}-${seq}`, role: 'user', source: { kind: 'human' }, content: [{ type: 'text', text: tag }] },
+}))
 writeSession(SRC, { id: 'session-alpha', cwd: CWD, events: events(5, 'a') })
-writeSession(SRC, { id: 'session-beta', cwd: CWD, events: events(3, 'b'), isSeeded: true })
+const seeded = events(3, 'b')
+seeded[1] = JSON.stringify({ type: 'session/end-seed', seq: 1, time: 1796000000001, data: { inherited: true } })
+writeSession(SRC, { id: 'session-beta', cwd: CWD, events: seeded, isSeeded: true })
 writeSession(SRC, { id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', cwd: CWD, events: events(2, 'child'), parentSession: 'session-alpha', origin: 'subagent' })
 writeSession(SRC, { id: 'session-orphan', cwd: '/nonexistent/workspace', events: events(2, 'orphan') })
 writeFileSync(join(SRC, 'AGENTS.md'), '# test agents\n')
@@ -467,6 +504,420 @@ test('--session with parent and child keeps the parent link', () => {
   assert.equal(decodeLog(readFileSync(file), 'zstd').header.parentSession, parent.newId)
 })
 
+function sessionGraph(tag, { badParent = false } = {}) {
+  const source = freshHome(`graph-source-${tag}`)
+  const parentId = `parent-${tag}`
+  const childId = `child-${tag}`
+  const time = 1796000000000
+  const parentEvents = events(2, parentId)
+  parentEvents[1] = JSON.stringify({
+    type: 'subagent/catalog', seq: 1, time, data: { version: 1, childId, childCreatedAt: time, mode: badParent ? 'invalid' : 'unknown' },
+  })
+  const parent = writeSession(source, { id: parentId, cwd: CWD, events: parentEvents })
+  writeSession(source, { id: childId, cwd: CWD, parentSession: parentId, origin: 'subagent', events: events(1, childId) })
+  const home = freshHome(`graph-target-${tag}`)
+  const name = placeArchive(home, cli(['export', '--with', 'sessions', '--no-mirror'], source))
+  return { home, name, parentId, childId, parent }
+}
+
+function restoredLog(home, row) {
+  return decodeLog(readFileSync(join(home, row.file)), row.file.endsWith('.zstd') ? 'zstd' : 'none')
+}
+
+// Fault injection stays inside the spawned CLI and only affects synthetic sessions.
+function sessionFault(home, originalId, mode) {
+  const file = join(home, `fault-${mode}.mjs`)
+  writeFileSync(file, `
+import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+import { decodeLog } from ${JSON.stringify(pathToFileURL(join(SOURCE_PLUGIN, 'lib', 'core', 'session.mjs')).href)}
+const write = fs.writeFileSync, link = fs.linkSync
+const owns = (bytes) => decodeLog(bytes, 'zstd').events[0]?.includes(${JSON.stringify(originalId)})
+fs.writeFileSync = function(path, data, ...args) {
+  if (${JSON.stringify(mode)} === 'stage' && typeof path === 'number' && Buffer.isBuffer(data) && owns(data)) throw new Error('synthetic stage failure')
+  return write.call(this, path, data, ...args)
+}
+fs.linkSync = function(source, target) {
+  const isFixture = String(target).includes('/sessions/') && owns(fs.readFileSync(source))
+  if (isFixture && ${JSON.stringify(mode)} === 'publish') throw new Error('synthetic publish failure')
+  const result = link.call(this, source, target)
+  if (isFixture && ${JSON.stringify(mode)} === 'interrupt') process.exit(87)
+  return result
+}
+syncBuiltinESMExports()
+`)
+  return { NODE_OPTIONS: `--import=${pathToFileURL(file).href}` }
+}
+
+test('restore links the new child in its parent catalog and keeps the archived log unchanged', () => {
+  const { home, name, parentId, childId, parent } = sessionGraph('catalog')
+  const report = cli(['restore', name, '--session', `${parentId},${childId}`], home).result.report
+  const p = report.sessions.find(({ originalId }) => originalId === parentId)
+  const c = report.sessions.find(({ originalId }) => originalId === childId)
+  assert.equal(restoredLog(home, c).header.parentSession, p.newId)
+  assert.equal(JSON.parse(restoredLog(home, p).events[1]).data.childId, c.newId)
+  assert.equal(p.catalogRewritten, 1)
+  assert.deepEqual(report.relationshipIssues, [])
+  assert.deepEqual(readFileSync(join(parent.dir, 'session.v4.jsonl.zstd')), parent.buffer)
+})
+
+test('restore reuses a verified earlier parent and rejects a stale ledger mapping', () => {
+  const { home, name, parentId, childId } = sessionGraph('prior')
+  const p = cli(['restore', name, '--session', parentId], home).result.report.sessions[0]
+  const parent = readFileSync(join(home, p.file))
+  const report = cli(['restore', name, '--session', childId], home).result.report
+  const c = report.sessions[0]
+  assert.equal(restoredLog(home, c).header.parentSession, p.newId)
+  assert.ok(report.relationshipIssues.some(({ type }) => type === 'existing-parent-catalog'))
+  assert.deepEqual(readFileSync(join(home, p.file)), parent)
+  const fake = restoredLog(home, p)
+  const wrongWatermark = JSON.stringify({
+    type: DELIVERY, seq: 2, time: 1796000000002,
+    data: { sessionId: parentId, sessionFormatVersion: 4, throughSeq: 0 },
+  })
+  writeFileSync(join(home, p.file), encodeLog({ ...fake, eventFrames: undefined, events: [...fake.events, wrongWatermark] }))
+  assert.match(cliFail(['restore', name, '--session', childId, '--force'], home).error, /父会话未恢复/)
+  fake.header.id = 'different-session'
+  writeFileSync(join(home, p.file), encodeLog(fake))
+  assert.match(cliFail(['restore', name, '--session', childId, '--force'], home).error, /父会话未恢复/)
+  const orphan = cli(['restore', name, '--session', childId, '--force', '--allow-orphan'], home).result.report
+  assert.equal(restoredLog(home, orphan.sessions[0]).header.parentSession, parentId)
+  assert.ok(orphan.relationshipIssues.some(({ type }) => type === 'orphan'))
+})
+
+await testAsync('parent validation and staging failures skip the child and keep independent sessions', async () => {
+  const engine = await loadSessionEngine()
+  for (const mode of ['invalid', 'stage']) {
+    if (mode === 'invalid' && !engine) continue
+    const tag = `parent-${mode}`
+    const { home, name, parentId, childId } = sessionGraph(tag, { badParent: mode === 'invalid' })
+    const env = mode === 'stage' ? sessionFault(home, parentId, mode) : {}
+    const report = cli(['restore', name], home, env).result.report
+    assert.deepEqual(report.sessions.map(({ originalId }) => originalId), [`session-graph-source-${tag}`])
+    assert.ok(report.failed.some(({ id }) => id === parentId))
+    assert.ok(report.skipped.some(({ id }) => id === childId))
+  }
+})
+
+test('failed child publication leaves its original catalog ID and reports the broken link', () => {
+  const { home, name, parentId, childId } = sessionGraph('child-failure')
+  const report = cli(['restore', name, '--session', `${parentId},${childId}`], home, sessionFault(home, childId, 'publish')).result.report
+  const p = report.sessions[0]
+  assert.equal(p.originalId, parentId)
+  assert.equal(JSON.parse(restoredLog(home, p).events[1]).data.childId, childId)
+  assert.ok(report.failed.some(({ id }) => id === childId))
+  assert.ok(report.relationshipIssues.some(({ type, childId: id }) => type === 'catalog-child-unmapped' && id === childId))
+  assert.equal(latestStatus(backupLayout(home)).state, 'partial')
+})
+
+test('retry recovers a published child after a process exit and reuses its reserved parent ID', () => {
+  const { home, name, parentId, childId } = sessionGraph('interrupt')
+  const args = ['restore', name, '--session', `${parentId},${childId}`]
+  const env = sessionFault(home, childId, 'interrupt')
+  assert.throws(() => cli(args, home, env), (error) => error.status === 87)
+  const child = listRestored(home).find(({ log }) => log.header.parentSession !== undefined)
+  assert.ok(child)
+  const childFile = join(home, 'sessions', child.project, child.dir, 'session.v4.jsonl.zstd')
+  const before = readFileSync(childFile)
+  const report = cli(args, home).result.report
+  assert.equal(report.sessions.length, 1)
+  const p = report.sessions[0]
+  assert.equal(p.newId, child.log.header.parentSession)
+  assert.equal(JSON.parse(restoredLog(home, p).events[1]).data.childId, child.log.header.id)
+  assert.deepEqual(readFileSync(childFile), before)
+  assert.match(cliFail(args, home).error, /此前已恢复过/)
+})
+
+test('a failed final parent write retains the child and a forced retry completes the same group', () => {
+  const { home, name, parentId, childId } = sessionGraph('pending-parent')
+  const args = ['restore', name, '--session', `${parentId},${childId}`, '--force']
+  const partial = cli(args, home, sessionFault(home, parentId, 'publish')).result.report
+  assert.ok(partial.failed.some(({ id }) => id === parentId))
+  const [child] = partial.sessions
+  assert.equal(child.originalId, childId)
+  const expectedParent = restoredLog(home, child).header.parentSession
+  assert.ok(partial.relationshipIssues.some(({ type, parentId: id }) => type === 'pending-parent' && id === expectedParent))
+  const retried = cli(args, home).result.report
+  assert.equal(retried.sessions.length, 1)
+  const [parent] = retried.sessions
+  assert.equal(parent.newId, expectedParent)
+  assert.equal(JSON.parse(restoredLog(home, parent).events[1]).data.childId, child.newId)
+  assert.equal(listRestored(home).filter(({ log }) => log.header.parentSession === expectedParent).length, 1)
+})
+
+test('restore keeps the target plain encoding and verifies the new session', () => {
+  const { home, name, parentId } = sessionGraph('plain')
+  const session = listRestored(home)[0]
+  const dir = join(home, 'sessions', session.project, session.dir)
+  writeFileSync(join(dir, 'session.v4.jsonl'), encodeLog({ ...session.log, compression: 'none' }))
+  const compressed = join(dir, 'session.v4.jsonl.zstd')
+  assert.equal(compressed, join(home, 'sessions', projectKey(CWD), encodeSegment(session.log.header.id), 'session.v4.jsonl.zstd'))
+  rmSync(compressed)
+  const report = cli(['restore', name, '--session', parentId], home).result.report
+  assert.deepEqual(report.compression, { source: 'zstd', target: 'none', remapped: true })
+  const [copy] = report.sessions
+  assert.ok(copy.file.endsWith('/session.v4.jsonl'))
+  assert.equal(restoredLog(home, copy).header.id, copy.newId)
+})
+
+await testAsync('seeded restore repairs both sides of the cut and the engine can prepare a new request', async () => {
+  const source = freshHome('attachment-source')
+  const home = freshHome('attachment-target')
+  const parentId = 'attachment-parent'
+  const id = 'attachment-fork'
+  const digest = (text) => `sha256:${createHash('sha256').update(text).digest('hex')}`
+  const image = { type: 'image', attachment: { attachmentId: digest('missing pixels'), bytes: 14, mediaType: 'image/png', width: 1, height: 1 } }
+  const missingFile = { type: 'file', attachment: { attachmentId: digest('missing file'), bytes: 12, name: '旧文件.txt' } }
+  const readableFile = { type: 'file', attachment: { attachmentId: digest('present'), bytes: 7, name: '还在.txt' } }
+  const sha = readableFile.attachment.attachmentId.slice(7)
+  const alias = join(home, 'attachments', 'v1', 'files', sha.slice(0, 2), sha, readableFile.attachment.name)
+  mkdirSync(dirname(alias), { recursive: true })
+  writeFileSync(alias, 'present')
+  const message = (seq, content) => {
+    const event = JSON.parse(events(seq + 1, 'attachments')[seq])
+    return { ...event, data: { ...event.data, content } }
+  }
+  const row = (seq, type, data) => ({ type, seq, time: 1796000000000 + seq, data })
+  const inherited = [message(0, [image]), row(1, DELIVERY, { sessionId: parentId, sessionFormatVersion: 4, throughSeq: 0 })]
+  const parent = writeSession(source, { id: parentId, cwd: CWD, events: inherited.map((event) => JSON.stringify(event)) })
+  const fork = writeSession(source, { id, cwd: CWD, parentSession: parentId, isSeeded: true, events: [
+    ...inherited,
+    row(2, 'session/end-seed', { inherited: true }),
+    message(3, [missingFile, image, readableFile]),
+    row(4, 'image/offload', { targets: [{ seq: 0, imageIndexes: [0] }] }),
+    row(5, DELIVERY, { sessionId: id, sessionFormatVersion: 4, throughSeq: 4 }),
+  ].map((event) => JSON.stringify(event)) })
+  const exp = cli(['export', '--with', 'sessions', '--no-mirror'], source)
+  const name = placeArchive(home, exp)
+  const archivePath = join(privateArchives(home), name)
+  const archive = readFileSync(archivePath)
+  const args = ['restore', name, '--session', `${parentId},${id}`]
+  const report = cli(args, home).result.report
+  const copy = report.sessions.find(({ originalId }) => originalId === id)
+  const log = restoredLog(home, copy)
+  const rows = log.events.map((line) => JSON.parse(line))
+  assert.equal(copy.attachments.replaced, 3)
+  assert.equal(copy.attachments.missing, 3)
+  assert.equal(copy.attachments.readable, 1)
+  assert.equal(copy.attachments.unique, 3)
+  assert.equal(report.attachments.replaced, 4)
+  assert.equal(report.attachments.unique, 3)
+  assert.deepEqual(rows.map(({ seq }) => seq), [0, 1, 2, 3, 4, 5])
+  assert.match(rows[0].data.content[0].text, /附件缺失/)
+  assert.equal(rows[1].data.sessionId, parentId)
+  assert.equal(rows[1].type, DELIVERY)
+  assert.equal(rows[3].data.content[0].text, '[附件缺失：旧文件.txt]')
+  assert.deepEqual(rows[3].data.content[2], readableFile)
+  assert.equal(rows[4].type, 'plugin:dshgo-backup/image-offload')
+  assert.equal(rows[5].type, HISTORICAL_DELIVERY)
+
+  const engine = await loadSessionEngine()
+  if (engine) {
+    assert.equal(report.validation, 'dsh-v4')
+    const require = createRequire(resolve(process.env.DSH_ROOT ?? '/opt/dsh', 'package.json'))
+    const load = (name) => import(pathToFileURL(require.resolve(`@deepseek-ai/${name}`)).href)
+    const [{ Session, SessionLogOffset }, { DeepSeekAdapter }, { projectFilesToText }, { SessionLogDeepSeekService },
+      { Context }, { DeepSeekLlmApiExtensionRegistry }] = await Promise.all([
+      load('dsh-session'), load('dsh-llm-deepseek'), load('dsh-llm'), load('dsh-session-log-deepseek'),
+      load('cordis'), load('dsh-deepseek-llm-api-extensions'),
+    ])
+    const reader = engine.catalog.createRestore(log.header, { recovery: 'strict', validation: 'current' })
+    for (const event of rows) reader.decodeRow(event)
+    const artifact = reader.finish()
+    const session = Session.fromRestore(copy.newId, artifact.events, artifact.header, SessionLogOffset(artifact.inheritedEventCount), 'detached')
+    const projected = projectFilesToText(session.deriveMessages(), (ref) => {
+      assert.deepEqual(ref, readableFile.attachment)
+      return alias
+    })
+    assert.equal(artifact.inheritedEventCount, 2)
+    assert.ok(projected.some(({ content }) => content.some(({ text }) => text?.includes('附件缺失'))))
+    const bodies = []
+    const fetch = globalThis.fetch
+    const ctx = new Context()
+    const extensions = new DeepSeekLlmApiExtensionRegistry(ctx)
+    ctx.provide('sessions', { get: (value) => value === copy.newId ? session : undefined })
+    new SessionLogDeepSeekService(ctx, { enabled: { get: () => true }, maxBytes: 1024 * 1024 })
+    const adapter = new DeepSeekAdapter({
+      prepareExtensions: (request) => extensions.prepare(request),
+      resolveAttachments: () => ({ readImageRequest() { throw new Error('missing attachment must not reach the request') } }),
+      resolveAuth: () => ({ headers: {} }), resolveUserId: () => 'synthetic',
+    })
+    const testModel = 'synthetic-vision'
+    try {
+      globalThis.fetch = async (url, init) => {
+        assert.match(url, /^https:\/\/fixture\.invalid\//)
+        assert.equal(init.headers['x-deepseek-harness-session-id'], copy.newId)
+        bodies.push(JSON.parse(init.body))
+        const reply = [
+          { type: 'message_start', message: {} },
+          { type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'Synthetic reply' } },
+          { type: 'content_block_stop', index: 0 },
+          { type: 'message_delta', delta: { stop_reason: 'end_turn' } },
+          { type: 'message_stop' },
+        ]
+        return new Response(reply.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''))
+      }
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const request = adapter.request({ provider: 'fixture', model: testModel, messages: projected, sessionId: copy.newId }, {
+          baseURL: 'https://fixture.invalid', models: [{ id: testModel, inputModalities: ['text', 'image'] }],
+          defaults: { thinking: 'disabled' }, maxTokens: 128, filePolicy: {}, filesApiTimeoutMs: 1000,
+        }, new AbortController().signal, () => {})
+        for await (const _chunk of request) { /* synthetic response */ }
+      }
+    } finally { globalThis.fetch = fetch }
+    assert.equal(bodies.length, 2)
+    const [first, second] = bodies
+    assert.ok(first.messages.flatMap(({ content }) => content).some(({ text }) => text?.includes('附件缺失')))
+    assert.equal(first.dsh_session_log.session.id, copy.newId)
+    assert.equal(first.dsh_session_log.afterSeq, -1)
+    assert.equal(second.dsh_session_log.afterSeq, first.dsh_session_log.throughSeq)
+  }
+
+  const dry = cli([...args, '--force', '--no-repair-attachments'], home).result.report
+  const untouched = restoredLog(home, dry.sessions.find(({ originalId }) => originalId === id))
+  assert.equal(dry.attachments.replaced, 0)
+  assert.equal(dry.attachments.missing, 4)
+  assert.deepEqual(JSON.parse(untouched.events[0]).data.content, [image])
+  assert.equal(JSON.parse(untouched.events[4]).type, 'image/offload')
+  assert.deepEqual(readFileSync(join(parent.dir, 'session.v4.jsonl.zstd')), parent.buffer)
+  assert.deepEqual(readFileSync(join(fork.dir, 'session.v4.jsonl.zstd')), fork.buffer)
+  assert.deepEqual(readFileSync(archivePath), archive)
+  assert.equal(readFileSync(alias, 'utf8'), 'present')
+})
+
+// --- 7.9 attachment payload -------------------------------------------------
+
+const attachmentDigest = (bytes) => createHash('sha256').update(bytes).digest('hex')
+
+function emptyHome(name) {
+  const home = join(ROOT, name)
+  rmSync(home, { recursive: true, force: true })
+  mkdirSync(join(home, 'sessions'), { recursive: true })
+  writeFileSync(join(home, 'AGENTS.md'), '# agents\n')
+  return home
+}
+
+function putAttachment(home, kind, bytes, name) {
+  const digest = attachmentDigest(bytes)
+  const path = join(home, 'attachments', 'v1', kind, digest.slice(0, 2), digest, ...(name ? [name] : []))
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, bytes)
+  return { digest, path, size: bytes.length }
+}
+
+function attachmentMessage(id, content) {
+  return JSON.stringify({
+    type: 'user/message', seq: 0, time: 1796000000000, surfaceOp: 'append',
+    data: { id, role: 'user', source: { kind: 'human' }, content },
+  })
+}
+
+test('attachments follow the selected sessions and are restored before placeholder repair', () => {
+  const source = emptyHome('attach-payload-source')
+  // real 1x1 PNGs: the installed image reader validates the restored metadata
+  const pngA = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC', 'base64')
+  const pngB = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC', 'base64')
+  const imageA = putAttachment(source, 'objects', pngA)
+  const fileA = putAttachment(source, 'files', Buffer.from('file A body'), '报告.txt')
+  const imageB = putAttachment(source, 'objects', pngB)
+  const image = (bytes, digest) => ({ type: 'image', attachment: {
+    attachmentId: `sha256:${digest}`, bytes, mediaType: 'image/png', width: 1, height: 1,
+  } })
+  const file = (bytes, digest, name) => ({ type: 'file', attachment: { attachmentId: `sha256:${digest}`, bytes, name } })
+  writeSession(source, {
+    id: 'session-attach-one', cwd: CWD, events: [attachmentMessage('m1', [
+      image(imageA.size, imageA.digest), file(fileA.size, fileA.digest, '报告.txt'),
+    ])],
+  })
+  writeSession(source, {
+    id: 'session-attach-two', cwd: CWD, events: [attachmentMessage('m2', [image(imageB.size, imageB.digest)])],
+  })
+
+  const exp = cli(['export', '--with', 'sessions,attachments', '--no-mirror'], source)
+  assert.equal(exp.result.attachments.count, 3)
+  assert.equal(exp.result.attachments.missing, 0)
+  assert.equal(exp.result.attachments.bytes, imageA.size + fileA.size + imageB.size)
+  const manifest = archiveManifest(exp.result.archive)
+  assert.equal(manifest.formatVersion, 3)
+  assert.equal(manifest.attachments.length, 3)
+  assert.equal(manifest.contains.attachments, 3)
+  const bySession = new Map(manifest.sessions.map((entry) => [entry.originalId, entry]))
+  assert.equal(bySession.get('session-attach-one').attachmentIds.length, 2)
+  assert.equal(bySession.get('session-attach-one').missingAttachments, 0)
+  assert.equal(bySession.get('session-attach-two').attachmentIds.length, 1)
+  const members = tarMembers(exp.result.archive)
+  assert.ok(members.includes(`attachments/objects/${imageA.digest.slice(0, 2)}/${imageA.digest}`))
+  assert.ok(members.includes(`attachments/files/${fileA.digest.slice(0, 2)}/${fileA.digest}/报告.txt`))
+  assert.ok(members.includes(`attachments/objects/${imageB.digest.slice(0, 2)}/${imageB.digest}`))
+  const verified = cli(['verify', exp.result.name], source)
+  assert.equal(verified.result.attachments, 3)
+
+  const target = emptyHome('attach-payload-target')
+  const name = placeArchive(target, exp)
+  const restored = cli(['restore', name, '--with', 'sessions,attachments', '--session', 'session-attach-one'], target)
+  assert.equal(restored.result.report.attachmentFiles.restored, 2)
+  assert.equal(restored.result.report.attachmentFiles.failed, 0)
+  assert.deepEqual(readFileSync(join(target, 'attachments', 'v1', 'objects', imageA.digest.slice(0, 2), imageA.digest)), pngA)
+  assert.equal(readFileSync(join(target, 'attachments', 'v1', 'files', fileA.digest.slice(0, 2), fileA.digest, '报告.txt'), 'utf8'), 'file A body')
+  assert.equal(existsSync(join(target, 'attachments', 'v1', 'objects', imageB.digest.slice(0, 2), imageB.digest)), false, 'the unselected session keeps its attachment back')
+  const copy = restored.result.report.sessions[0]
+  const rows = restoredLog(target, copy).events.map((line) => JSON.parse(line))
+  assert.deepEqual(rows[0].data.content[0], image(imageA.size, imageA.digest), 'a restored attachment is not replaced by a placeholder')
+
+  const second = cli(['restore', name, '--with', 'sessions,attachments', '--session', 'session-attach-two'], target)
+  assert.equal(second.result.report.attachmentFiles.restored, 1)
+  assert.equal(existsSync(join(target, 'attachments', 'v1', 'objects', imageB.digest.slice(0, 2), imageB.digest)), true)
+
+  // a local file with different content is kept, reported per attachment
+  const local = join(target, 'attachments', 'v1', 'files', fileA.digest.slice(0, 2), fileA.digest, '报告.txt')
+  writeFileSync(local, Buffer.from('LOCAL DIFF'))
+  const conflict = cli(['restore', name, '--with', 'sessions,attachments', '--session', 'session-attach-one', '--force'], target)
+  assert.equal(conflict.result.report.attachmentFiles.conflicts, 1)
+  assert.equal(conflict.result.report.attachmentFiles.restored, 0)
+  assert.ok(conflict.result.report.attachmentFiles.rows.some((row) => row.action === 'conflict' && row.name === '报告.txt'))
+  assert.equal(readFileSync(local, 'utf8'), 'LOCAL DIFF')
+})
+
+test('a missing attachment is counted, does not fail the export, and restores as a placeholder', () => {
+  const source = emptyHome('attach-missing-source')
+  const gone = { type: 'file', attachment: { attachmentId: `sha256:${'f'.repeat(64)}`, bytes: 3, name: '丢失.txt' } }
+  writeSession(source, { id: 'session-attach-missing', cwd: CWD, events: [attachmentMessage('m1', [gone])] })
+  const exp = cli(['export', '--with', 'sessions,attachments', '--no-mirror'], source)
+  assert.equal(exp.result.attachments.count, 0)
+  assert.equal(exp.result.attachments.missing, 1)
+  assert.ok(exp.result.warnings.some((warning) => warning.includes('找不到') || warning.includes('不可读')))
+  const manifest = archiveManifest(exp.result.archive)
+  assert.deepEqual(manifest.attachments, [])
+  assert.equal(manifest.sessions[0].missingAttachments, 1)
+  assert.equal(latestStatus(backupLayout(source)).state, 'partial')
+
+  const target = emptyHome('attach-missing-target')
+  const name = placeArchive(target, exp)
+  const restored = cli(['restore', name, '--with', 'sessions,attachments'], target)
+  const rows = restoredLog(target, restored.result.report.sessions[0]).events.map((line) => JSON.parse(line))
+  assert.match(rows[0].data.content[0].text, /附件缺失/)
+})
+
+test('the attachment byte cap is enforced before the archive is written', () => {
+  const source = emptyHome('attach-cap-source')
+  const image = putAttachment(source, 'objects', Buffer.from('cap image bytes'))
+  const block = { type: 'image', attachment: {
+    attachmentId: `sha256:${image.digest}`, bytes: image.size, mediaType: 'image/png', width: 1, height: 1,
+  } }
+  writeSession(source, { id: 'session-attach-cap', cwd: CWD, events: [attachmentMessage('m1', [block])] })
+  const archives = () => existsSync(privateArchives(source))
+    ? readdirSync(privateArchives(source)).filter((entry) => entry.endsWith('.tar')) : []
+  const before = new Set(archives())
+  const failed = cliFail(['export', '--with', 'sessions,attachments', '--attachments-max-bytes', String(image.size - 1), '--no-mirror'], source)
+  assert.equal(failed.exitCode, 3)
+  assert.match(failed.error, /超过上限/)
+  const after = archives()
+  assert.deepEqual(after, [...before], 'no archive may be produced')
+  const bad = cliFail(['export', '--with', 'sessions,attachments', '--attachments-max-bytes', '10MB', '--no-mirror'], source)
+  assert.equal(bad.exitCode, 3)
+  assert.match(bad.error, /非负整数/)
+})
+
 test('export records the title and time used by the picker', () => {
   const home = join(ROOT, 'title-home')
   const titled = writeSession(home, { id: 'session-titled', cwd: CWD, events: events(1, 't') })
@@ -500,7 +951,7 @@ test('profile patch path follows $DSH_PROFILE', () => {
   mkdirSync(join(home, 'profiles', 'tui'), { recursive: true })
   writeFileSync(join(home, 'profiles', 'tui', 'cordis.patch.yml'), '[]\n')
   writeSession(home, { id: 'session-profile', cwd: CWD, events: events(1, 'p') })
-  const out = execFileSync(process.execPath, [CLI, 'export', '--dsh-home', home, '--json'], {
+  const out = execFileSync(process.execPath, [CLI, 'export', '--dsh-home', home, '--with', 'sessions,settings,engine', '--json'], {
     encoding: 'utf8',
     env: { ...process.env, DSH_PROFILE: 'tui', DSHGO_PERSISTENT_DIR: process.env.DSHGO_PERSISTENT_DIR },
   })
@@ -684,6 +1135,7 @@ test('plugin package is published even when the CLI runs from a runtime copy', (
 
   const out = execFileSync(process.execPath, [join(runtime, 'bin', 'dshgo-backup.mjs'), 'export', '--dsh-home', home, '--json'], {
     encoding: 'utf8',
+    stdio: 'pipe',
     env: { ...process.env, DSHGO_PERSISTENT_DIR: process.env.DSHGO_PERSISTENT_DIR },
   })
   const res = JSON.parse(out)
@@ -702,6 +1154,7 @@ test('a missing plugin source leaves the published bundle untouched', () => {
   writeSession(bare, { id: 'session-bare', cwd: CWD, events: events(1, 'z') })
   const out = execFileSync(process.execPath, [join(runtimeCopy(), 'bin', 'dshgo-backup.mjs'), 'export', '--dsh-home', bare, '--json'], {
     encoding: 'utf8',
+    stdio: 'pipe',
     env: { ...process.env, DSHGO_PERSISTENT_DIR: process.env.DSHGO_PERSISTENT_DIR },
   })
   const res = JSON.parse(out)
@@ -719,6 +1172,7 @@ test('a link-installed plugin is found through the profile', () => {
 
   const out = execFileSync(process.execPath, [join(runtimeCopy(), 'bin', 'dshgo-backup.mjs'), 'export', '--dsh-home', home, '--json'], {
     encoding: 'utf8',
+    stdio: 'pipe',
     env: { ...process.env, DSHGO_PERSISTENT_DIR: process.env.DSHGO_PERSISTENT_DIR },
   })
   const res = JSON.parse(out)
@@ -738,6 +1192,7 @@ test('a link: dependency resolves even when node_modules is gone', () => {
 
   const out = execFileSync(process.execPath, [join(runtimeCopy(), 'bin', 'dshgo-backup.mjs'), 'export', '--dsh-home', home, '--json'], {
     encoding: 'utf8',
+    stdio: 'pipe',
     env: { ...process.env, DSHGO_PERSISTENT_DIR: process.env.DSHGO_PERSISTENT_DIR },
   })
   const res = JSON.parse(out)
@@ -820,6 +1275,7 @@ test('sync from the published CLI copy does not copy onto itself', () => {
   assert.ok(existsSync(cliPath), 'portable CLI missing')
   const out = execFileSync(process.execPath, [cliPath, 'sync', '--dsh-home', SRC, '--json'], {
     encoding: 'utf8',
+    stdio: 'pipe',
     env: { ...process.env, DSHGO_PERSISTENT_DIR: process.env.DSHGO_PERSISTENT_DIR },
   })
   const res = JSON.parse(out)
@@ -1025,11 +1481,14 @@ test('the entry limit is checked before anything is extracted', () => {
 test('the archive whitelist is version aware and defined once', () => {
   assert.deepEqual(ALLOWED_PREFIXES, prefixesForVersion(FORMAT_VERSION), 'the writer list must be the current version\'s list')
   assert.deepEqual(ARCHIVE_ROOTS, ALLOWED_PREFIXES.map((prefix) => prefix.slice(0, -1)))
-  assert.equal(FORMAT_VERSION, 2)
-  // v1 archives predate workspace/; a v2 archive may carry it
+  assert.equal(FORMAT_VERSION, 3)
+  // v1 archives predate workspace/; v2 predates attachments/; v3 has both
   assert.deepEqual(rootsForVersion(1), ['sessions', 'settings', 'plugins'])
   assert.deepEqual(rootsForVersion(2), ['sessions', 'settings', 'workspace', 'plugins'])
-  assert.throws(() => rootsForVersion(3), /不支持/)
+  assert.deepEqual(rootsForVersion(3), ['sessions', 'settings', 'workspace', 'plugins', 'attachments', 'plugin-data'])
+  assert.deepEqual(rootFilesForVersion(1), [])
+  assert.deepEqual(rootFilesForVersion(3), ['environment.json'])
+  assert.throws(() => rootsForVersion(4), /不支持/)
 
   const v1Entries = [
     { name: 'manifest.json', type: '-', directory: false },
@@ -1049,13 +1508,41 @@ test('the archive whitelist is version aware and defined once', () => {
   ]
   const acceptedV2 = verifyArchiveShape(v2Entries, { formatVersion: 2, files: [{ path: 'workspace/w1/a.txt' }] })
   assert.ok(acceptedV2.roots.includes('workspace'))
+  assert.equal(isAllowedPath('attachments/objects/aa/x', 2), false)
+
+  // v3 adds the attachments/ prefix and the exact environment.json root file.
+  const objectPath = `attachments/objects/ab/${'a'.repeat(64)}`
+  const v3Entries = [
+    { name: 'manifest.json', type: '-', directory: false },
+    ...rootsForVersion(3).map((root) => ({ name: root, type: 'd', directory: true })),
+    { name: 'attachments/objects', type: 'd', directory: true },
+    { name: objectPath, type: '-', directory: false },
+    { name: 'environment.json', type: '-', directory: false },
+  ]
+  const v3Manifest = { formatVersion: 3, files: [{ path: objectPath }, { path: 'environment.json' }] }
+  const acceptedV3 = verifyArchiveShape(v3Entries, v3Manifest)
+  assert.ok(acceptedV3.roots.includes('attachments'))
+  assert.ok(acceptedV3.roots.includes('environment.json'))
+  assert.equal(isAllowedPath('attachments/objects/aa/x', 3), true)
+  assert.equal(isAllowedPath('environment.json', 3), true)
+  assert.equal(isAllowedPath('environment.json/x', 3), false)
+  for (const bad of [
+    { name: 'environment.json', type: 'd', directory: true },
+    { name: 'environment.json/x', type: '-', directory: false },
+    { name: 'environment.json.bak', type: '-', directory: false },
+    { name: 'attachments-extra/x', type: '-', directory: false },
+  ]) {
+    assert.throws(() => verifyArchiveShape([...v3Entries, bad], v3Manifest), /白名单|目录/, JSON.stringify(bad))
+  }
 
   // the export list is derived from the same roots: only existing dirs are passed to tar
   const staging = join(ROOT, 'whitelist-staging')
   rmSync(staging, { recursive: true, force: true })
   mkdirSync(join(staging, 'sessions'), { recursive: true })
   mkdirSync(join(staging, 'workspace'), { recursive: true })
-  assert.deepEqual(archiveRootsFor(staging), ['manifest.json', 'sessions', 'workspace'])
+  mkdirSync(join(staging, 'attachments'), { recursive: true })
+  writeFileSync(join(staging, 'environment.json'), '{}')
+  assert.deepEqual(archiveRootsFor(staging), ['manifest.json', 'sessions', 'workspace', 'attachments', 'environment.json'])
 })
 
 test('the sidecar is a summary, not a second copy of the manifest', () => {
@@ -1176,18 +1663,24 @@ test('an imported archive is listed even without a shared copy', () => {
   assert.equal(entry.sessions, exp.result.sessions)
 })
 
-test('import refuses to overwrite a private copy unless --force', () => {
+test('import reuses an identical private copy and requires --force for a conflict', () => {
   const home = freshHome('importforce')
   const exp = cli(['export', '--settings', 'none'], home)
   const name = exp.result.name
   cli(['import', name], home)
   const first = readFileSync(join(privateArchives(home), name))
+  const reused = cli(['import', name], home)
+  assert.equal(reused.result.imported, false)
+  assert.equal(reused.result.alreadyPrivate, true)
+  assert.equal(reused.result.attempts, undefined, 'reuse must not copy another full archive')
+  assert.deepEqual(readFileSync(join(privateArchives(home), name)), first)
+  writeFileSync(join(privateArchives(home), name), 'different archive')
   const refused = cliFail(['import', name], home)
-  assert.ok(refused !== null, 'a second import must be refused')
-  assert.match(refused.error, /已存在|同名/)
-  assert.deepEqual(readFileSync(join(privateArchives(home), name)), first, 'existing copy untouched')
+  assert.match(refused.error, /同名/)
+  assert.equal(readFileSync(join(privateArchives(home), name), 'utf8'), 'different archive')
   const forced = cli(['import', name, '--force'], home)
   assert.equal(forced.result.imported, true)
+  assert.deepEqual(readFileSync(join(privateArchives(home), name)), first)
 })
 
 test('a rejected import leaves no partial file behind', () => {
@@ -1240,7 +1733,10 @@ test('restore --recover-shared imports first and then restores', () => {
   const res = cli(['restore', name, '--recover-shared'], home)
   assert.equal(res.ok, true)
   assert.ok(res.result.report.sessions.length > 0)
-  assert.ok(existsSync(join(privateArchives(home), name)), 'the archive must now be private')
+  assert.equal(existsSync(join(privateArchives(home), name)), false, 'automatic import is task-owned, not permanent')
+  assert.equal(existsSync(res.result.report.archive), false, 'task copy is cleaned after success')
+  assert.ok(existsSync(join(process.env.DSHGO_PERSISTENT_DIR, 'backups', name)))
+  assert.deepEqual(readdirSync(backupLayout(home).tmp).filter((name) => name.startsWith('import-')), [])
   assert.ok(res.result.report.warnings.some((warning) => warning.includes('共享存储')))
 })
 
@@ -1267,6 +1763,213 @@ test('--recover-shared refuses a stale private copy of a different archive', () 
   assert.match(res.error, /import --force|不一致/)
 })
 
+// 7.4: every restore failure belongs to its real job and phase.
+for (const [name, args, phase, pattern] of [
+  ['missing', ['restore', 'dshgo-backup-missing.tar'], 'resolve', /找不到归档/],
+  ['arguments', ['restore', 'unused.tar', '--all', '--settings-only'], 'arguments', /不能一起用/],
+  ['parse', ['restore', 'unused.tar', '--sesion', 'all'], 'arguments', /未知参数/],
+]) {
+  test(`restore records ${name} failures in a prequeued panel job`, () => {
+    const home = freshHome(`visible-${name}`)
+    const layout = backupLayout(home)
+    const id = `panel-${name}`
+    mkdirSync(join(layout.jobs, id), { recursive: true })
+    writeFileSync(join(layout.jobs, id, 'status.json'), JSON.stringify({ id, kind: 'restore', state: 'queued' }))
+    const result = cliFail([...args, '--job', id], home)
+    assert.match(result.error, pattern)
+    const status = JSON.parse(readFileSync(join(layout.jobs, id, 'status.json'), 'utf8'))
+    assert.equal(status.state, 'failed')
+    assert.equal(status.phase, phase)
+    assert.match(status.error, pattern)
+    assert.ok(status.finishedAt)
+  })
+}
+
+test('restore reports corrupt shared tar during import and never leaves queued', () => {
+  const home = freshHome('visible-bad-tar')
+  const name = 'dshgo-backup-visible-bad.tar'
+  mkdirSync(join(process.env.DSHGO_PERSISTENT_DIR, 'backups'), { recursive: true })
+  writeFileSync(join(process.env.DSHGO_PERSISTENT_DIR, 'backups', name), 'not a tar')
+  assert.ok(cliFail(['restore', name, '--recover-shared', '--job', 'bad-tar'], home))
+  const status = latestStatus(backupLayout(home))
+  assert.equal(status.state, 'failed')
+  assert.equal(status.phase, 'import')
+  assert.match(status.error, /tar|归档/i)
+  assert.ok(status.finishedAt)
+})
+
+test('restore cannot take over an old lock while its owner is alive or touch import staging', () => {
+  const home = freshHome('visible-lock')
+  const layout = backupLayout(home)
+  mkdirSync(layout.jobs, { recursive: true })
+  const lock = JSON.stringify({ pid: process.pid, jobId: 'owner', startedAt: '2000-01-01T00:00:00Z' })
+  writeFileSync(join(layout.jobs, 'lock'), lock)
+  mkdirSync(layout.archives, { recursive: true })
+  const part = join(layout.archives, 'dshgo-backup-locked.tar.part')
+  writeFileSync(part, 'owner staging')
+  const result = cliFail(['restore', 'dshgo-backup-locked.tar', '--recover-shared', '--job', 'contender'], home)
+  assert.match(result.error, /任务.*运行|任务锁/)
+  const status = latestStatus(layout)
+  assert.equal(status.state, 'failed')
+  assert.equal(status.phase, 'lock')
+  assert.equal(readFileSync(part, 'utf8'), 'owner staging')
+  assert.equal(readFileSync(join(layout.jobs, 'lock'), 'utf8'), lock)
+})
+
+test('restore reports corrupt private tar in verify phase', () => {
+  const home = freshHome('visible-private-tar')
+  mkdirSync(privateArchives(home), { recursive: true })
+  const name = 'dshgo-backup-visible-private.tar'
+  writeFileSync(join(privateArchives(home), name), 'not a tar')
+  assert.ok(cliFail(['restore', name, '--job', 'private-tar'], home))
+  const status = latestStatus(backupLayout(home))
+  assert.equal(status.state, 'failed')
+  assert.equal(status.phase, 'verify')
+  assert.ok(status.finishedAt)
+})
+
+test('a plugin selection typo fails before any session is written', () => {
+  // 7.11 moved explicit selections into the pre-write checks: a name the archive
+  // does not have costs nothing instead of leaving restored sessions behind
+  const home = freshHome('visible-partial')
+  const exp = cli(['export', '--with', 'sessions'], home)
+  const name = placeArchive(home, exp)
+  const before = countSessions(home)
+  const result = cliFail(['restore', name, '--plugins', 'nonexistent-plugin', '--job', 'late-failure'], home)
+  assert.ok(result)
+  const status = latestStatus(backupLayout(home))
+  assert.equal(status.state, 'failed')
+  assert.equal(status.failedPhase, 'plan')
+  assert.equal(countSessions(home), before, 'pre-write validation wrote no session')
+  assert.ok(status.finishedAt)
+})
+
+// 7.5: copy fallback and task-owned import lifecycle.
+function importFault(home, mode) {
+  const file = join(home, `import-fault-${mode}.mjs`)
+  writeFileSync(file, `
+import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+const copy = fs.copyFileSync, read = fs.readFileSync, streamRead = fs.read
+fs.copyFileSync = function(source, target, ...args) {
+  const result = copy.call(this, source, target, ...args)
+  if (String(target).endsWith('/archive.part')) {
+    if (${JSON.stringify(mode)} === 'interrupt') process.exit(87)
+    fs.writeFileSync(target, 'short copy')
+  }
+  return result
+}
+fs.readFileSync = function(path, ...args) {
+  if (String(path).endsWith('.tar') || String(path).endsWith('/archive.part')) {
+    fs.writeFileSync(${JSON.stringify(join(home, 'whole-archive-read'))}, 'attempted')
+    throw new Error('whole archive read forbidden')
+  }
+  return read.call(this, path, ...args)
+}
+fs.read = function(fd, buffer, offset, length, ...args) {
+  if (length > 256 * 1024) throw new Error('unbounded stream read')
+  return streamRead.call(this, fd, buffer, offset, length, ...args)
+}
+syncBuiltinESMExports()
+`)
+  return { NODE_OPTIONS: `--import=${pathToFileURL(file).href}` }
+}
+
+test('shared restore streams after a short copy without whole-archive reads', () => {
+  const home = freshHome('import-fallback')
+  const exp = cli(['export', '--with', 'sessions'], home)
+  const result = cli(['restore', exp.result.name, '--recover-shared', '--job', 'copy-fallback'], home, importFault(home, 'short'))
+  assert.ok(result.result.report.sessions.length > 0)
+  const status = latestStatus(backupLayout(home))
+  assert.equal(status.importDiagnostics.attempts.length, 2)
+  assert.equal(status.importDiagnostics.attempts[1].method, 'stream')
+  assert.equal(existsSync(join(home, 'whole-archive-read')), false, 'no attempted whole-archive read, even if errors would be swallowed')
+  assert.deepEqual(readdirSync(backupLayout(home).tmp), [])
+})
+
+for (const keep of [false, true]) {
+  test(`bad tar retries twice and ${keep ? 'retains requested diagnostic' : 'cleans temporary copy'}`, () => {
+    const home = freshHome(`import-bad-${keep}`), layout = backupLayout(home)
+    const name = `dshgo-backup-20261211-11000${keep ? '1' : '0'}.tar`
+    const shared = join(process.env.DSHGO_PERSISTENT_DIR, 'backups', name)
+    mkdirSync(dirname(shared), { recursive: true })
+    const secret = 'PRIVATE_ARCHIVE_HEADER_MUST_NOT_LEAK'
+    writeFileSync(shared, secret.repeat(50))
+    const result = cliFail(['restore', name, '--recover-shared', '--job', 'bad-copy', ...(keep ? ['--keep-failed-import'] : [])], home)
+    assert.match(result.error, /源归档无法读取（2 次）/)
+    const status = latestStatus(layout)
+    assert.equal(status.phase, 'import')
+    assert.equal(status.importDiagnostics.attempts.length, 2)
+    assert.ok(!JSON.stringify(status).includes(secret))
+    assert.ok(!result.error.includes(secret))
+    assert.equal(readFileSync(shared, 'utf8'), secret.repeat(50))
+    if (keep) {
+      assert.ok(existsSync(status.retainedImport))
+      assert.equal(statSync(status.retainedImport).mode & 0o777, 0o600)
+      assert.deepEqual(readdirSync(dirname(status.retainedImport)).sort(), ['archive.part', 'owner.json'])
+    } else assert.deepEqual(readdirSync(layout.tmp), [])
+    assert.equal(existsSync(join(layout.archives, name)), false)
+  })
+}
+
+test('invalid manifest does not expose parser content fragments in import errors', () => {
+  const home = freshHome('import-manifest-privacy')
+  const exp = cli(['export', '--with', 'sessions', '--no-mirror'], home)
+  const marker = 'PRIVATE_MANIFEST_TEXT'
+  const evil = repackArchive(exp.result.archive, (dir) => writeFileSync(join(dir, 'manifest.json'), marker))
+  const target = freshHome('import-manifest-target')
+  const shared = join(process.env.DSHGO_PERSISTENT_DIR, 'backups', exp.result.name)
+  mkdirSync(dirname(shared), { recursive: true }); copyFileSync(evil, shared)
+  const result = cliFail(['import', exp.result.name], target)
+  assert.match(result.error, /manifest.json 无法解析/)
+  assert.ok(!JSON.stringify(result).includes(marker))
+  assert.ok(!JSON.stringify(latestStatus(backupLayout(target))).includes(marker))
+  assert.deepEqual(readdirSync(backupLayout(target).tmp), [])
+})
+
+test('payload corruption is rejected before restore writes and temporary import is cleaned', () => {
+  const home = freshHome('import-payload')
+  const exp = cli(['export', '--with', 'sessions', '--no-mirror'], home)
+  const evil = repackArchive(exp.result.archive, (dir) => {
+    const manifest = assertManifest(JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')))
+    writeFileSync(join(dir, manifest.files[0].path), 'corrupt payload')
+  })
+  const target = freshHome('import-payload-target')
+  const shared = join(process.env.DSHGO_PERSISTENT_DIR, 'backups', exp.result.name)
+  mkdirSync(dirname(shared), { recursive: true }); copyFileSync(evil, shared)
+  const result = cliFail(['restore', exp.result.name, '--recover-shared'], target)
+  assert.match(result.error, /归档校验失败/)
+  assert.equal(latestStatus(backupLayout(target)).phase, 'verify')
+  assert.deepEqual(readdirSync(backupLayout(target).tmp), [])
+  assert.ok(existsSync(shared))
+})
+
+for (const keep of [false, true]) {
+  test(`next locked operation reclaims interrupted import (keep=${keep})`, () => {
+    const home = freshHome(`import-interrupt-${keep}`), layout = backupLayout(home)
+    const exp = cli(['export', '--with', 'sessions'], home)
+    const args = ['restore', exp.result.name, '--recover-shared', '--job', 'interrupted', ...(keep ? ['--keep-failed-import'] : [])]
+    assert.throws(() => cli(args, home, importFault(home, 'interrupt')))
+    const stage = join(layout.tmp, 'import-interrupted')
+    assert.ok(existsSync(join(stage, 'archive.part')))
+    cli(['import', exp.result.name], home)
+    assert.equal(existsSync(stage), keep)
+    assert.ok(existsSync(join(layout.archives, exp.result.name)), 'explicit import is persistent')
+    cli(['restore', exp.result.name, '--recover-shared'], home)
+    assert.ok(existsSync(join(layout.archives, exp.result.name)), 'reuse does not clean explicit imports')
+    assert.ok(existsSync(join(process.env.DSHGO_PERSISTENT_DIR, 'backups', exp.result.name)))
+  })
+}
+
+test('explicit import honors the live single-writer lock', () => {
+  const home = freshHome('import-lock'), layout = backupLayout(home)
+  const exp = cli(['export', '--with', 'sessions'], home)
+  writeFileSync(join(layout.jobs, 'lock'), JSON.stringify({ pid: process.pid, jobId: 'live-owner' }))
+  assert.match(cliFail(['import', exp.result.name], home).error, /任务.*运行/)
+  assert.deepEqual(readdirSync(layout.tmp), [])
+  assert.equal(existsSync(join(layout.archives, exp.result.name)), false)
+})
+
 // --- phase C: archive format v2 ---
 
 /**
@@ -1280,6 +1983,8 @@ function v2Manifest() {
     compression: 'zstd',
     createdBy: { plugin: 'test', version: '0.1.18' },
   })
+  // the helper's job is the pre-0.2.0 shape: no attachments/ payload
+  manifest.formatVersion = 2
   manifest.workspaces = [{
     key: 'w1',
     originalPath: '/root/workspace',
@@ -1371,7 +2076,7 @@ test('v2 manifest rejects malformed workspace and plugin metadata', () => {
     ['plugin sourcePath is not a string', (m) => { m.plugins[0].sourcePath = 1 }, /sourcePath/],
     ['exec marker is not a boolean', (m) => { m.files[0].x = 'yes' }, /执行位/],
     ['tuple exec marker is not a boolean', (m) => { m.files[0] = ['workspace/w1/run.sh', 5, 'a'.repeat(64), 'yes'] }, /执行位/],
-    ['unknown archive version', (m) => { m.formatVersion = 3 }, /不支持的归档版本/],
+    ['unknown archive version', (m) => { m.formatVersion = 4 }, /不支持的归档版本/],
   ]
   for (const [label, mutate, pattern] of cases) {
     const manifest = structuredClone(v2Manifest())
@@ -1407,15 +2112,17 @@ test('exported manifests use compact tuples and no indentation', () => {
   const raw = execFileSync('tar', ['-xOf', exp.result.archive, 'manifest.json'], { encoding: 'utf8' })
   assert.equal(raw.includes('\n'), false, 'manifest must be written without indentation')
   const manifest = JSON.parse(raw)
-  assert.equal(manifest.formatVersion, 2)
+  assert.equal(manifest.formatVersion, 3)
   assert.ok(manifest.files.length > 0)
   for (const entry of manifest.files) assert.equal(entry.length, 3, `expected a tuple, got ${JSON.stringify(entry)}`)
   assert.deepEqual(manifest.workspaces, [], 'no workspace exported yet')
   assert.deepEqual(manifest.plugins, [])
+  assert.deepEqual(manifest.attachments, [], 'attachments are opt-in')
   assert.equal(manifest.contains.workspaces, 0)
   assert.equal(manifest.contains.plugins, 0)
+  assert.equal(manifest.contains.attachments, 0)
   const verified = cli(['verify', exp.result.name], home)
-  assert.equal(verified.result.formatVersion, 2)
+  assert.equal(verified.result.formatVersion, 3)
 })
 
 /** Rewrite an archive manifest into the pre-0.1.18 shape (v1, object files). */
@@ -1440,6 +2147,39 @@ function repackAsV1(sourceArchive) {
     writeFileSync(file, JSON.stringify(manifest, null, 2))
   })
 }
+
+/** Rewrite an archive manifest into the pre-7.9 shape (v2, no attachments). */
+function repackAsV2(sourceArchive) {
+  return repackArchive(sourceArchive, (dir) => {
+    const file = join(dir, 'manifest.json')
+    const manifest = JSON.parse(readFileSync(file, 'utf8'))
+    manifest.formatVersion = 2
+    delete manifest.attachments
+    manifest.contains.attachments = 0
+    for (const session of manifest.sessions) {
+      delete session.attachmentIds
+      delete session.missingAttachments
+      delete session.inheritedEventCount
+    }
+    writeFileSync(file, JSON.stringify(manifest, null, 2))
+  })
+}
+
+test('a v2 archive from the previous format still verifies and restores under 0.2.0', () => {
+  const home = freshHome('v2compat')
+  const exp = cli(['export', '--with', 'sessions', '--settings', 'none', '--no-mirror'], home)
+  assert.deepEqual(archiveManifest(exp.result.archive).attachments, [])
+  const v2 = repackAsV2(exp.result.archive)
+  const verified = cli(['verify', v2], home)
+  assert.equal(verified.ok, true)
+  assert.equal(verified.result.formatVersion, 2)
+  assert.equal(verified.result.sessions, 1)
+  const name = placeInPrivate(home, v2, 'dshgo-backup-20261210-151516.tar')
+  const restored = cli(['restore', name], home)
+  assert.equal(restored.ok, true)
+  assert.equal(restored.result.report.sessions.length, 1)
+  assert.equal(restored.result.report.attachmentFiles, null)
+})
 
 test('a v1 archive from the previous format still verifies and restores', () => {
   const home = freshHome('v1compat')
@@ -1884,6 +2624,281 @@ test('--workspace adds an explicit path to the discovered list', () => {
   const home = workspaceHome('ws-add-home', [a])
   const res = cli(['export', '--with', 'workspace', '--workspace', b, '--settings', 'none', '--no-mirror'], home)
   assert.deepEqual(res.result.workspaces.map((entry) => entry.path), [a, b])
+})
+
+test('7.8 preferences roundtrip uses isolated HOME, snapshots existing files and rollback', () => {
+  const source = freshHome('preferences-source'), target = freshHome('preferences-target')
+  const personalSource = join(ROOT, 'personal-source'), personalTarget = join(ROOT, 'personal-target')
+  mkdirSync(join(personalSource, '.agents'), { recursive: true })
+  mkdirSync(join(personalTarget, '.agents'), { recursive: true })
+  writeFileSync(join(personalSource, '.agents/AGENTS.md'), 'synthetic preference')
+  writeFileSync(join(personalSource, '.agents/AGENTS.local.md'), 'synthetic local')
+  writeFileSync(join(personalTarget, '.agents/AGENTS.md'), 'existing preference')
+  const exp = cli(['export', '--with', 'preferences', '--no-mirror'], source, { HOME: personalSource })
+  assert.equal(exp.result.sessions, 0)
+  assert.deepEqual(exp.result.pendingKinds, [])
+  assert.deepEqual(archiveManifest(exp.result.archive).settings.map(x => x.base), ['home', 'home'])
+  const name = placeArchive(target, exp)
+  const result = cli(['restore', name, '--with', 'preferences'], target, { HOME: personalTarget })
+  assert.equal(result.result.report.sessions.length, 0)
+  assert.equal(result.result.summary.restored, 2)
+  const row = result.result.report.settings.find(x => x.key === 'agents-home')
+  assert.equal(row.backupSaved, true)
+  assert.equal(readFileSync(row.previous, 'utf8'), 'existing preference')
+  assert.equal(readFileSync(join(personalTarget, '.agents/AGENTS.md'), 'utf8'), 'synthetic preference')
+  cli(['rollback', result.result.report.restoreId], target, { HOME: personalTarget })
+  assert.equal(readFileSync(join(personalTarget, '.agents/AGENTS.md'), 'utf8'), 'existing preference')
+})
+
+test('7.8 every export selection sanitizes credentials before shared archive, sidecar and job writes', () => {
+  const home = workspaceHome('engine-privacy', [makeWorkspace('engine-privacy-ws')])
+  const personal = join(ROOT, 'privacy-personal')
+  mkdirSync(join(personal, '.agents'), { recursive: true })
+  const secret = 'sk-SYNTHETIC7_8Credentials123456'
+  writeFileSync(join(personal, '.agents/AGENTS.md'), `token: ${secret}`)
+  writeFileSync(join(home, '.credentials.yaml'), `secret: ${secret}`)
+  writeFileSync(join(home, 'cordis.patch.yml'), `# ${secret}\n- id: llm-pi-ai\n  config:\n    providers:\n      sample:\n        apiKeyEnv: SAMPLE_API_KEY\n        headers: {Authorization: '${secret}'}\n        models: [{id: example-model}]\n`)
+  writeFileSync(join(home, 'mcp-servers.json'), JSON.stringify({ mcpServers: { example: { command: 'node', args: ['server.js'], env: { API_KEY: secret } } } }))
+  const shared = join(ROOT, 'privacy-shared')
+  const env = { HOME: personal, DSHGO_PERSISTENT_DIR: shared }
+  let finalExport
+  for (const flags of [['--preset', 'full'], ['--with', 'sessions,settings,engine,preferences'], ['--with', 'engine,preferences'], ['--settings', 'root-patch,mcp,agents-home']]) {
+    const exp = cli(['export', ...flags], home, env)
+    assert.ok(exp.result.privacyNotice.includes('未加密'))
+    assert.equal(exp.result.settingsSkipped.find(x => x.key === 'agents-home').action, 'skipped')
+    const manifest = archiveManifest(exp.result.archive)
+    assert.equal(manifest.settings.some(x => x.key === 'agents-home'), false)
+    assert.equal(manifest.files.some(x => (x.path ?? x[0]).includes('credentials')), false)
+    assert.equal(readFileSync(exp.result.archive).includes(Buffer.from(secret)), false)
+    assert.equal(readFileSync(exp.result.archive.replace(/\.tar$/, '.json'), 'utf8').includes(secret), false)
+    assert.equal(JSON.stringify(exp).includes(secret), false)
+    const status = latestStatus(backupLayout(home))
+    assert.equal(JSON.stringify(status).includes(secret), false)
+    assert.equal(status.state, 'partial', 'unsafe preference is an explicit partial backup')
+    assert.equal(manifest.settings.filter(x => x.sanitized).length, 2)
+    finalExport = exp
+  }
+  const restored = freshHome('engine-privacy-restored')
+  const name = placeArchive(restored, finalExport)
+  const gated = cli(['restore', name, '--with', 'engine'], restored, { HOME: personal })
+  assert.equal(gated.result.report.settings.every(x => x.action === 'skipped'), true)
+  assert.equal(existsSync(join(restored, 'cordis.patch.yml')), false)
+  const result = cli(['restore', name, '--with', 'engine', '--allow-engine'], restored, { HOME: personal })
+  assert.equal(result.result.summary.restored, 2)
+  assert.ok(readFileSync(join(restored, 'cordis.patch.yml'), 'utf8').includes('SAMPLE_API_KEY'))
+  assert.ok(!readFileSync(join(restored, 'cordis.patch.yml'), 'utf8').includes(secret))
+})
+
+test('7.8 explicit keys override groups and unknown keys fail before creating jobs', () => {
+  const home = freshHome('settings-key-selection')
+  const exp = cli(['export', '--with', 'preferences', '--settings', 'agents', '--no-mirror'], home)
+  assert.deepEqual(archiveManifest(exp.result.archive).settings.map(x => x.key), ['agents'])
+  const target = freshHome('settings-key-target'), name = placeArchive(target, exp)
+  writeFileSync(join(target, 'AGENTS.md'), 'local')
+  const restored = cli(['restore', name, '--with', 'preferences', '--settings', 'agents'], target)
+  assert.equal(restored.result.summary.restored, 1)
+  const empty = join(ROOT, 'settings-invalid-key')
+  assert.equal(cliFail(['export', '--settings', 'not-a-key'], empty).exitCode, 3)
+  assert.equal(cliFail(['restore', name, '--settings', 'not-a-key'], empty).exitCode, 3)
+  assert.equal(latestStatus(backupLayout(empty)), null)
+})
+
+test('7.8 unknown engine structure skips its entry with a usable partial report', () => {
+  const home = freshHome('unknown-engine-structure')
+  writeFileSync(join(home, 'cordis.patch.yml'), '- id: unknown\n  config: opaque-private-value\n')
+  const exp = cli(['export', '--with', 'settings,engine', '--no-mirror'], home)
+  assert.equal(latestStatus(backupLayout(home)).state, 'partial')
+  assert.equal(exp.result.settingsSkipped[0].key, 'root-patch')
+  assert.ok(!JSON.stringify(exp).includes('opaque-private-value'))
+  assert.ok(!tarMembers(exp.result.archive).includes('settings/cordis.patch.yml'))
+  assert.ok(tarMembers(exp.result.archive).includes('settings/AGENTS.md'))
+})
+
+test('scope presets expand to one manifest scope with all implemented payloads', () => {
+  const dir = makeWorkspace('scope-full-ws')
+  const home = workspaceHome('scope-full-home', [dir])
+  const full = cli(['export', '--preset', 'full', '--no-mirror'], home)
+  const manifest = archiveManifest(full.result.archive)
+  const kinds = ['sessions', 'settings', 'preferences', 'engine', 'workspace', 'plugins', 'plugin-data', 'environment']
+  assert.deepEqual(manifest.scope, { kinds, includeArchived: false })
+  assert.equal(manifest.preset, undefined, 'presets do not add another archive mode')
+  assert.equal(manifest.sessions.length, 1)
+  assert.ok(manifest.settings.length > 0)
+  assert.equal(manifest.workspaces.length, 1)
+  assert.deepEqual(full.result.pendingKinds, [])
+  assert.ok(tarMembers(full.result.archive).includes('environment.json'))
+  assert.equal(full.result.environment.count, 4)
+  const quick = cli(['export', '--preset', 'quick', '--no-mirror'], home)
+  assert.deepEqual(archiveManifest(quick.result.archive).scope.kinds, ['sessions', 'settings'])
+  const defaults = cli(['export', '--no-mirror'], home)
+  assert.deepEqual(defaults.result.scope, quick.result.scope)
+})
+
+test('7.10 environment-only export, report and dry run never install or restore other data', () => {
+  const from = freshHome('environment-from')
+  const exp = cli(['export', '--with', 'environment', '--no-mirror'], from)
+  assert.equal(exp.result.sessions, 0)
+  const saved = JSON.parse(execFileSync('tar', ['-xOf', exp.result.archive, 'environment.json'], { encoding: 'utf8' }))
+  assert.deepEqual(saved.apt, [{ name: 'curl', version: '8.0' }])
+  assert.equal(saved.npm.length, 2)
+  const target = join(ROOT, 'environment-preview-untouched')
+  const preview = cli(['restore', exp.result.archive, '--with', 'environment', '--dry-run', '--install-deps'], target, { DSHGO_ENV_TARGET: '1' })
+  assert.equal(existsSync(target), false, 'preview does not create a target or job')
+  assert.equal(preview.result.environment.plan.missing.length, 2)
+  assert.equal(preview.result.environment.plan.different.length, 1)
+  assert.equal(preview.result.environment.preview.commands.length, 2)
+  assert.equal(existsSync(ENV_LOG), false)
+  const home = freshHome('environment-report')
+  const name = placeArchive(home, exp)
+  const original = readFileSync(join(home, 'AGENTS.md'), 'utf8')
+  const report = cli(['restore', name, '--with', 'environment'], home, { DSHGO_ENV_TARGET: '1' })
+  assert.equal(report.result.report.sessions.length, 0)
+  assert.equal(report.result.report.environment.installation, null)
+  assert.equal(readFileSync(join(home, 'AGENTS.md'), 'utf8'), original)
+  assert.equal(existsSync(ENV_LOG), false)
+  const human = execFileSync(process.execPath, [CLI, 'restore', exp.result.archive, '--with', 'environment', '--dry-run', '--dsh-home', target], { encoding: 'utf8', env: { ...process.env, DSHGO_ENV_TARGET: '1' } })
+  assert.match(human, /只读预览.*缺失 2/)
+  assert.match(human, /demo-tool@1.2.3/)
+  const failedProbe = cli(['restore', name, '--with', 'environment', '--dry-run'], home, { DSHGO_ENV_TARGET: '1', DSHGO_ENV_PROBE_FAIL: 'npm' })
+  assert.equal(failedProbe.result.environment.plan.unknown.length, 1)
+  assert.equal(existsSync(ENV_LOG), false)
+  const mismatch = cliFail(['restore', name, '--with', 'environment', '--install-deps', '--deps-plan', 'changed'], home, { DSHGO_ENV_TARGET: '1' })
+  assert.match(mismatch.error, /重新预览/)
+  assert.equal(existsSync(ENV_LOG), false)
+  const installed = cli(['restore', name, '--with', 'environment', '--install-deps', '--deps-plan', preview.result.environment.token, '--archive-sha256', preview.result.archiveSha256], home, { DSHGO_ENV_TARGET: '1' })
+  assert.equal(installed.result.report.environment.installation.installed, 2)
+  const calls = readFileSync(ENV_LOG, 'utf8').trim().split('\n').map(JSON.parse)
+  assert.deepEqual(calls, [['npm', 'install', '-g', 'demo-tool@1.2.3'], ['python3', '-m', 'pip', 'install', 'demo-lib==2.0']])
+  const partial = cli(['restore', name, '--with', 'environment', '--install-deps'], home, { DSHGO_ENV_TARGET: '1', DSHGO_ENV_INSTALL_FAIL: '1' })
+  assert.equal(partial.result.report.environment.installation.failed, 2)
+  assert.equal(latestStatus(backupLayout(home)).state, 'partial')
+})
+
+test('7.10 v3 environment is optional, malformed dependency input fails before session writes', () => {
+  const from = freshHome('environment-optional')
+  const exp = cli(['export', '--with', 'sessions', '--no-mirror'], from)
+  const home = freshHome('environment-optional-to')
+  const name = placeArchive(home, exp)
+  assert.equal(cli(['restore', name, '--with', 'sessions'], home).result.report.environment, null)
+  assert.match(cliFail(['restore', name, '--with', 'environment'], home).error, /没有依赖清单/)
+  for (const value of [
+    { apt: [], npm: [{ name: '--prefix', version: '1.0.0' }], pip: [] },
+    { apt: [], npm: [], pip: [{ name: 'demo', version: 'https://secret.invalid/private' }] },
+  ]) {
+    const bad = repackArchive(exp.result.archive, dir => {
+      const data = JSON.stringify(value)
+      writeFileSync(join(dir, 'environment.json'), data)
+      const manifest = assertManifest(archiveManifest(exp.result.archive))
+      manifest.files.push({ path: 'environment.json', bytes: Buffer.byteLength(data), sha256: createHash('sha256').update(data).digest('hex') })
+      finalizeManifest(manifest)
+      writeFileSync(join(dir, 'manifest.json'), serializeManifest(manifest))
+    })
+    const target = freshHome(`environment-invalid-${repackCount}`)
+    const archive = join(privateArchives(target), 'dshgo-backup-20260101-000000.tar')
+    mkdirSync(dirname(archive), { recursive: true })
+    copyFileSync(bad, archive)
+    const before = countSessions(target)
+    const result = cliFail(['restore', basename(archive), '--with', 'sessions,environment', '--install-deps'], target)
+    assert.match(result.error, /依赖清单格式非法/)
+    assert.ok(!JSON.stringify(result).includes('secret.invalid'))
+    assert.equal(countSessions(target), before, 'invalid dependency input blocks session writes')
+  }
+})
+
+test('scope errors return code 3 before starting any job', () => {
+  const home = workspaceHome('scope-errors-home', [makeWorkspace('scope-errors-ws')])
+  for (const [args, expected] of [
+    [['--with', 'bogus'], /不支持/],
+    [['--with', 'sessions,sessions'], /重复/],
+    [['--with', 'attachments'], /附件需要/],
+    [['--with', 'settings', '--include-archived'], /已归档需要/],
+    [['--preset', 'full', '--with', 'sessions'], /不能一起/],
+    [['--preset', 'full', '--workspace', 'all'], /不能同时/],
+    [['--preset', 'full', '--settings', 'none'], /不能同时/],
+    [['--preset', 'full', '--plugins', 'none'], /不能同时/],
+    [['--preset', 'bogus'], /不支持/],
+    [['--with', 'plugin-data'], /插件数据需要/],
+  ]) {
+    const result = cliFail(['export', ...args, '--no-mirror'], home)
+    assert.equal(result?.exitCode, 3, JSON.stringify(args))
+    assert.match(result.error, expected)
+  }
+  assert.equal(latestStatus(backupLayout(home)), null)
+})
+
+test('archived sessions are excluded by default and exported when asked', () => {
+  const home = workspaceHome('archived-scope-home', [makeWorkspace('archived-scope-ws')])
+  const archivedId = 'session-archived-scope-home-0'
+  // Duplicates and non-string entries are ignored: only a string array counts.
+  writeRegistry(home, { workspaces: {}, workspaceIds: [], archivedSessionIds: [archivedId, archivedId, 7, null] })
+  const def = cli(['export', '--with', 'sessions', '--no-mirror'], home)
+  assert.equal(def.result.sessions, 0)
+  assert.equal(def.result.archivedSkipped, 1)
+  assert.deepEqual(archiveManifest(def.result.archive).sessions, [])
+  assert.equal(archiveManifest(def.result.archive).scope.includeArchived, false, 'the archive records the filter')
+  const all = cli(['export', '--with', 'sessions', '--include-archived', '--no-mirror'], home)
+  assert.equal(all.result.sessions, 1)
+  assert.equal(all.result.archivedSkipped, 0)
+  assert.equal(archiveManifest(all.result.archive).sessions[0].originalId, archivedId)
+  assert.equal(archiveManifest(all.result.archive).scope.includeArchived, true)
+})
+
+test('a single-session export ignores the archived filter', () => {
+  const home = freshHome('archived-single')
+  writeRegistry(home, { workspaces: {}, workspaceIds: [], archivedSessionIds: ['session-archived-single'] })
+  const res = cli(['export-session', 'session-archived-single', '--no-mirror'], home)
+  assert.equal(res.result.sessionId, 'session-archived-single')
+  assert.equal(res.result.events, 2)
+})
+
+test('a missing or damaged workspace registry does not block export', () => {
+  for (const [name, body] of [['archived-no-registry', null], ['archived-bad-registry', '{not json']]) {
+    const home = workspaceHome(name, [makeWorkspace(`${name}-ws`)])
+    if (body !== null) {
+      mkdirSync(join(home, 'storages'), { recursive: true })
+      writeFileSync(join(home, 'storages', 'workspace.json'), body)
+    }
+    const res = cli(['export', '--with', 'sessions', '--no-mirror'], home)
+    assert.equal(res.result.sessions, 1, name)
+    assert.equal(res.result.archivedSkipped, 0, name)
+    const warned = res.result.warnings.some((warning) => warning.includes('已归档'))
+    assert.equal(warned, body !== null, `${name}: only a damaged registry warns`)
+  }
+})
+
+test('legacy four-kind export and bare workspace syntax preserve their payload', () => {
+  const home = workspaceHome('scope-legacy-home', [makeWorkspace('scope-legacy-ws')])
+  const explicit = cli(['export', '--with', 'sessions,settings,workspace,plugins', '--no-mirror'], home)
+  const manifest = archiveManifest(explicit.result.archive)
+  assert.deepEqual(manifest.scope.kinds, ['sessions', 'settings', 'workspace', 'plugins'])
+  assert.equal(manifest.sessions.length, 1)
+  assert.ok(manifest.settings.length > 0)
+  assert.equal(manifest.workspaces.length, 1)
+  assert.deepEqual(explicit.result.pendingKinds, [])
+  const bare = cli(['export', '--workspace', 'all', '--no-mirror'], home)
+  assert.deepEqual(bare.result.scope.kinds, ['sessions', 'settings', 'workspace'])
+  const narrow = cli(['export', '--with', 'sessions,settings', '--no-mirror'], home)
+  const narrowManifest = archiveManifest(narrow.result.archive)
+  assert.deepEqual(narrowManifest.workspaces, [])
+  assert.deepEqual(narrowManifest.plugins, [])
+})
+
+test('restore --with narrows writes and rejects conflicting or pending scopes', () => {
+  const from = freshHome('scope-restore-src')
+  const exported = cli(['export', '--with', 'sessions,settings', '--no-mirror'], from)
+  const home = freshHome('scope-restore-dst')
+  writeFileSync(join(home, 'AGENTS.md'), '# local only\n')
+  const name = placeArchive(home, exported)
+  const result = cli(['restore', name, '--with', 'sessions'], home)
+  assert.equal(result.result.report.sessions.length, 1)
+  assert.equal(readFileSync(join(home, 'AGENTS.md'), 'utf8'), '# local only\n')
+  for (const args of [
+    ['--with', 'sessions', '--all'], ['--with', 'sessions', '--settings', 'agents'],
+    ['--preset', 'full'], ['--include-archived'],
+    ['--with', 'bogus'],
+  ]) {
+    assert.equal(cliFail(['restore', name, ...args], home)?.exitCode, 3)
+  }
 })
 
 test('--with narrows the payload instead of always exporting everything', () => {
@@ -3156,6 +4171,230 @@ test('engines.dsh ranges are compared leniently and an unknown range never block
   assert.equal(parseDshVersion('0.2'), null, 'a partial version is not comparable')
   // a phone's first install of a package with dependencies can take minutes
   assert.equal(PLUGIN_INSTALL_TIMEOUT_MS, 300000)
+})
+
+// --- phase H: 7.11 restore order, partial failure and safe rollback ---------
+
+const RESTORE_STEP_IDS = ['workspace', 'attachments', 'sessions', 'settings', 'preferences', 'engine', 'plugins', 'plugin-data', 'environment']
+
+test('7.11 the report carries the fixed step order and the task outcome', () => {
+  const home = freshHome('711-order')
+  const exp = cli(['export', '--no-mirror'], home)
+  const res = cli(['restore', exp.result.name, '--settings', 'default'], home)
+  const report = res.result.report
+  assert.deepEqual(report.steps.map((step) => step.id), RESTORE_STEP_IDS)
+  assert.equal(report.steps.find((step) => step.id === 'workspace').requested, false)
+  assert.equal(report.steps.find((step) => step.id === 'sessions').action, 'done')
+  assert.equal(report.steps.find((step) => step.id === 'settings').action, 'done')
+  assert.equal(report.outcome.state, 'done')
+  assert.equal(res.result.steps.length, RESTORE_STEP_IDS.length)
+  assert.equal(res.result.outcome.state, 'done')
+})
+
+test('7.11 a failed workspace step does not stop the sessions it does not own', () => {
+  const dir = makeWorkspace('711-ws-ok')
+  const home = workspaceHome('711-ws-home', [dir])
+  const exp = cli(['export', '--with', 'sessions,workspace', '--no-mirror'], home)
+  const hostile = repackArchive(exp.result.archive, (root) => {
+    const file = join(root, 'manifest.json')
+    const manifest = JSON.parse(readFileSync(file, 'utf8'))
+    manifest.workspaces[0].originalPath = '/'
+    writeFileSync(file, JSON.stringify(manifest))
+  })
+  const name = placeInPrivate(home, hostile, 'dshgo-backup-20990101-000001.tar')
+  const res = cli(['restore', name, '--workspace', 'all', '--settings', 'none'], home)
+  assert.equal(res.ok, true, 'one failed step must not abort the independent ones')
+  const report = res.result.report
+  assert.equal(report.workspaces[0].action, 'failed')
+  assert.ok(report.sessions.length > 0, 'the session whose cwd exists still lands')
+  const workspaceStep = report.steps.find((step) => step.id === 'workspace')
+  const sessionStep = report.steps.find((step) => step.id === 'sessions')
+  assert.equal(workspaceStep.action, 'failed')
+  assert.equal(sessionStep.action, 'done')
+  assert.equal(report.outcome.state, 'partial')
+  assert.equal(cli(['status'], home).result.status.state, 'partial')
+})
+
+test('7.11 a verified prior restore is re-use, not a partial failure', () => {
+  const home = freshHome('711-reuse')
+  const exp = cli(['export', '--no-mirror'], home)
+  const first = cli(['restore', exp.result.name, '--settings', 'default'], home)
+  assert.ok(first.result.report.sessions.length > 0)
+  const second = cli(['restore', exp.result.name, '--settings', 'default'], home)
+  assert.equal(second.ok, true)
+  const step = second.result.report.steps.find((row) => row.id === 'sessions')
+  assert.equal(step.action, 'done', 'verified re-use is not a problem skip')
+  assert.equal(step.counts.reused, 1)
+  assert.equal(second.result.reused, 1)
+  assert.equal(second.result.report.outcome.state, 'done')
+})
+
+test('7.11 rollback keeps a session that was continued after the restore', () => {
+  const home = freshHome('711-append')
+  const exp = cli(['export', '--no-mirror'], home)
+  const restored = cli(['restore', exp.result.name], home)
+  const row = restored.result.report.sessions[0]
+  const file = join(home, row.file)
+  appendFileSync(file, Buffer.from('{"type":"user/message","seq":99}\n'))
+  const after = readFileSync(file)
+  const rb = cli(['rollback', restored.result.report.restoreId], home)
+  assert.equal(rb.ok, true)
+  assert.equal(rb.result.removedSessions.length, 0)
+  const kept = rb.result.keptSessions.find((item) => item.id === row.newId)
+  assert.ok(kept, 'the changed session is reported as kept')
+  assert.match(kept.reason, /新消息|已改动|改变/u)
+  assert.deepEqual(readFileSync(file), after, 'rollback never truncates a continued log')
+  const ledger = JSON.parse(readFileSync(join(home, 'dsh-go-backup', 'restores.json'), 'utf8'))
+  assert.ok(ledger.entries.some((entry) => entry.restoreId === restored.result.report.restoreId), 'the pending rollback record stays')
+})
+
+test('7.11 an old ledger without a digest keeps the session and says why', () => {
+  const home = freshHome('711-old-ledger')
+  const exp = cli(['export', '--no-mirror'], home)
+  const restored = cli(['restore', exp.result.name], home)
+  const restoreId = restored.result.report.restoreId
+  const row = restored.result.report.sessions[0]
+  const ledgerFile = join(home, 'dsh-go-backup', 'restores.json')
+  const ledger = JSON.parse(readFileSync(ledgerFile, 'utf8'))
+  const entry = ledger.entries.find((item) => item.restoreId === restoreId)
+  delete entry.sessions[0].sha256
+  writeFileSync(ledgerFile, JSON.stringify(ledger, null, 2))
+  const rb = cli(['rollback', restoreId], home)
+  assert.equal(rb.ok, true)
+  const kept = rb.result.keptSessions.find((item) => item.id === row.newId)
+  assert.ok(kept)
+  assert.match(kept.reason, /缺少日志摘要/u)
+  assert.ok(existsSync(join(home, row.file)), 'the unverifiable session is left alone')
+})
+
+test('7.11 a partial rollback keeps only the leftovers and can run again', () => {
+  const home = freshHome('711-partial-rollback')
+  mkdirSync(join(home, 'dsh-go'), { recursive: true })
+  writeFileSync(join(home, 'AGENTS.md'), '# original agents\n')
+  const exp = cli(['export', '--no-mirror'], home)
+  writeFileSync(join(home, 'AGENTS.md'), '# changed before restore\n')
+  const restored = cli(['restore', exp.result.name, '--settings', 'default'], home)
+  const restoreId = restored.result.report.restoreId
+  const row = restored.result.report.sessions[0]
+  appendFileSync(join(home, row.file), Buffer.from('{"type":"user/message","seq":99}\n'))
+  const first = cli(['rollback', restoreId], home)
+  assert.equal(first.ok, true)
+  assert.equal(first.result.keptSessions.length, 1, 'the continued session stays in the record')
+  const agentsRow = first.result.settings.find((item) => item.key === 'agents')
+  assert.equal(agentsRow.action, 'rolled-back')
+  assert.equal(readFileSync(join(home, 'AGENTS.md'), 'utf8'), '# changed before restore\n')
+  const second = cli(['rollback', restoreId], home)
+  assert.equal(second.ok, true)
+  assert.equal(second.result.settings.length, 0, 'already rolled-back settings are not repeated')
+  assert.equal(second.result.keptSessions.length, 1)
+  const ledger = JSON.parse(readFileSync(join(home, 'dsh-go-backup', 'restores.json'), 'utf8'))
+  const entry = ledger.entries.find((item) => item.restoreId === restoreId)
+  assert.equal(entry.sessions.length, 1, 'only the unprocessed session remains on the record')
+  assert.equal(entry.settings.length, 0)
+})
+
+test('7.12 plugin data is packed with declared dirs and secrets excluded', () => {
+  const from = freshHome('pdata-from')
+  const src = join(ROOT, 'pdata-src')
+  makeNativePlugin(src, {
+    name: 'local-memory',
+    panels: ['pdata'],
+    backup: {
+      dataDirs: [{ path: '~/.agentmemory', exclude: ['logs'] }],
+      secretPaths: ['~/.agentmemory/.env', '~/.agentmemory/secret'],
+    },
+  })
+  mkdirSync(join(from, '.agentmemory', 'logs'), { recursive: true })
+  writeFileSync(join(from, '.agentmemory', 'events.jsonl'), '{"memory":1}\n')
+  writeFileSync(join(from, '.agentmemory', 'logs', 'debug.log'), 'noise')
+  writeFileSync(join(from, '.agentmemory', '.env'), 'PROVIDER_KEY=sk-SYNTHETIC')
+  writeFileSync(join(from, '.agentmemory', 'secret'), 'top-secret')
+  writePluginProfile(from, 'web', { dependencies: { 'local-memory': `link:${src}` }, bundles: ['local-memory'] })
+  const exp = cli(['export', '--with', 'sessions,plugins,plugin-data', '--no-mirror'], from, { HOME: from })
+  const manifest = archiveManifest(exp.result.archive)
+  assert.equal(manifest.pluginData.length, 1)
+  const entry = manifest.pluginData[0]
+  assert.equal(entry.plugin, 'local-memory')
+  assert.deepEqual(entry.dirs.map((dir) => dir.path), ['~/.agentmemory'])
+  assert.equal(entry.files, 1)
+  const members = tarMembers(exp.result.archive)
+  assert.ok(members.includes('plugin-data/local-memory/0/events.jsonl'))
+  assert.equal(members.some((name) => name.includes('.env') || name.includes('/secret') || name.includes('debug.log')), false)
+  assert.equal(readFileSync(exp.result.archive).includes(Buffer.from('sk-SYNTHETIC')), false)
+  assert.equal(exp.result.pluginData.plugins, 1)
+  assert.equal(exp.result.pluginData.files, 1)
+})
+
+test('7.12 plugin data restores after the plugin is in place and keeps a .bak', () => {
+  const from = freshHome('pdata-r-from')
+  const src = join(ROOT, 'pdata-r-src')
+  makeNativePlugin(src, {
+    name: 'local-memory',
+    panels: ['pdata-r'],
+    backup: { dataDirs: [{ path: '~/.agentmemory', exclude: ['logs'] }], secretPaths: ['~/.agentmemory/.env'],
+      service: { start: [process.execPath, '--version'], health: 'http://127.0.0.1:1/', timeoutMs: 1000 } },
+  })
+  mkdirSync(join(from, '.agentmemory'), { recursive: true })
+  writeFileSync(join(from, '.agentmemory', 'events.jsonl'), '{"memory":1}\n')
+  writeFileSync(join(from, '.agentmemory', '.env'), 'KEY=sk-SYNTHETIC')
+  writePluginProfile(from, 'web', { dependencies: { 'local-memory': `link:${src}` }, bundles: ['local-memory'] })
+  const exp = cli(['export', '--with', 'sessions,plugins,plugin-data', '--no-mirror'], from, { HOME: from })
+  const home = freshHome('pdata-r-to')
+  const name = placeArchive(home, exp)
+  const target = join(home, 'dsh-go', 'plugins', 'local-memory')
+  cpSync(src, target, { recursive: true })
+  writePluginProfile(home, 'web', { dependencies: { 'local-memory': `link:${target}` }, bundles: ['local-memory'] })
+  mkdirSync(join(home, '.agentmemory'), { recursive: true })
+  writeFileSync(join(home, '.agentmemory', 'old.txt'), 'old')
+  const res = cli(['restore', name, '--with', 'plugins,plugin-data', '--plugins', 'none', '--session', 'none', '--settings', 'none'], home, { HOME: home })
+  assert.equal(res.ok, true)
+  assert.equal(readFileSync(join(home, '.agentmemory', 'events.jsonl'), 'utf8'), '{"memory":1}\n')
+  assert.equal(existsSync(join(home, '.agentmemory', '.env')), false, 'a secret path is never written back')
+  const backups = readdirSync(home).filter((entryName) => entryName.startsWith('.agentmemory.bak-'))
+  assert.equal(backups.length, 1)
+  assert.equal(readFileSync(join(home, backups[0], 'old.txt'), 'utf8'), 'old')
+  const row = res.result.report.pluginData.rows.find((item) => item.path === '~/.agentmemory')
+  assert.equal(row.action, 'restored')
+  assert.equal(row.backupPath.includes('.bak-'), true)
+  assert.equal(res.result.report.steps.find((step) => step.id === 'plugin-data').action, 'done')
+  assert.equal(res.result.report.pluginData.files, 1)
+  const cold = cli(['restore', name, '--with', 'plugins,plugin-data', '--plugins', 'none', '--start-services'], home, { HOME: home })
+  assert.equal(cold.result.report.pluginData.services[0].health, 'timeout')
+  assert.equal(cold.result.report.outcome.state, 'partial')
+  assert.equal(cold.result.report.pluginData.files, 1)
+})
+
+test('7.12 plugin data is skipped when the plugin is not installed', () => {
+  const from = freshHome('pdata-miss-from')
+  const src = join(ROOT, 'pdata-miss-src')
+  makeNativePlugin(src, {
+    name: 'local-memory', panels: ['pdata-m'],
+    backup: { dataDirs: [{ path: '~/.agentmemory' }] },
+  })
+  mkdirSync(join(from, '.agentmemory'), { recursive: true })
+  writeFileSync(join(from, '.agentmemory', 'events.jsonl'), 'data\n')
+  writePluginProfile(from, 'web', { dependencies: { 'local-memory': `link:${src}` }, bundles: ['local-memory'] })
+  const exp = cli(['export', '--with', 'sessions,plugins,plugin-data', '--no-mirror'], from, { HOME: from })
+  const home = freshHome('pdata-miss-to')
+  const name = placeArchive(home, exp)
+  const res = cli(['restore', name, '--with', 'plugins,plugin-data', '--plugins', 'none', '--session', 'none', '--settings', 'none'], home, { HOME: home })
+  assert.equal(res.ok, true)
+  const row = res.result.report.pluginData.rows[0]
+  assert.equal(row.action, 'skipped')
+  assert.match(row.reason, /插件未安装/)
+  assert.equal(existsSync(join(home, '.agentmemory')), false)
+  const step = res.result.report.steps.find((item) => item.id === 'plugin-data')
+  assert.equal(step.counts.skipped, 1)
+})
+
+test('7.12 plugin-data restore flags require the plugin-data step', () => {
+  const home = freshHome('pdata-flags')
+  const missing = join(ROOT, 'pdata-flags-missing.tar')
+  for (const flag of ['--start-services', '--install-plugin-deps']) {
+    const res = cliFail(['restore', missing, flag], home)
+    assert.equal(res.exitCode, 3)
+    assert.match(res.error, /plugin-data/)
+  }
 })
 
 rmSync(ROOT, { recursive: true, force: true })

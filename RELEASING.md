@@ -2,30 +2,25 @@
 
 面向维护者。发版按顺序做，缺一步容易出现「版本号变了但面板还跑旧代码」这类问题。
 
-## 0. 版本号要改两处
+## 0. 版本号只写一处
 
-`$DSH_HOME/dsh-go-backup/runtime/<版本>/` 里的 CLI 副本**只在缺失时复制**。
-所以只要改了 `lib/` 或 `bin/`，就必须同时改：
-
-- `package.json` 的 `version`
-- `lib/index.js` 的 `const VERSION`
-
-两处不一致时面板会继续用旧副本，而且不报错。
+`$DSH_HOME/dsh-go-backup/runtime/<版本>/` 里的 CLI 副本按版本缓存。0.2.7 起，私有副本复制完成才写入 `.ready`；中断后下次启动任务会重试复制。标记不是文件校验和。
+所以只要改了 `lib/` 或 `bin/`，就必须改 `package.json` 的 `version`。
+`lib/index.js` 与命令行都从 `package.json` 读版本号，不再单独维护；改了版本号，
+下一次运行就会用新的运行时副本。
 
 ## 1. 测试
 
 ```sh
-node test/synthetic.mjs      # 合成环境端到端，不碰真实数据
-node test/panel-smoke.mjs    # 面板壳 + CLI 子进程
+npm test                     # 单元 + 合成环境端到端 + 面板烟测
 ```
 
-要求 Node ≥ 22.15（内置 zstd）和 `tar`；CI 用 Node 24。
+要求 Node ≥ 22.15（内置 zstd）和 `tar`；CI 在 Node 22.15.0 与 24 上跑同一套测试。
 
 ## 2. 改版本号
 
 ```sh
 npm version patch --no-git-tag-version   # 0.1.9 -> 0.1.10
-# 再把 lib/index.js 的 VERSION 改成同一个号
 ```
 
 ## 3. 更新记录
@@ -120,7 +115,7 @@ DSHGO_PERSISTENT_DIR=/tmp/rel-check node bin/dshgo-backup.mjs export --dsh-home 
 ```sh
 git revert <commit>
 npm version patch --no-git-tag-version
-# 同步 lib/index.js 的 VERSION，重新走第 1 步起
+# 重新走第 1 步起
 ```
 
 已经装到机器上的：

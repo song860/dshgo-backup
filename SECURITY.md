@@ -8,7 +8,7 @@
 
 先把边界说清楚，方便判断一个问题算不算安全问题：
 
-- **只读写本地文件**。不做网络请求、没有遥测、没有账号体系。
+- **备份只读写本地文件**。没有遥测或账号体系；显式安装插件或依赖会交给对应包管理器联网。
 - **不碰凭据**：`.credentials.yaml` 永不读取、永不打包。
 - **不碰引擎私有接口**：不调用 `sessionPersistence`、`dshGoDeletion` 等内部模块，只按已知磁盘格式读写。
 - **不重启、不杀进程**：备份/恢复都是 CLI 子进程写文件。
@@ -29,7 +29,11 @@
 
 ## 数据与隐私
 
-- 备份**包含聊天记录**，默认写到共享存储（手机上是 `/sdcard/Download/DSH-Go`），**不加密**。
+- 依赖清单包含工具名称和固定版本，不保存包管理器原始输出、凭据或来源 URL。恢复默认只报告；依赖预览仅在独立临时目录校验归档，不写恢复目标或运行安装命令。
+- 依赖安装需显式 `--install-deps` 或面板单独确认。包名与版本采用对应管理器的白名单规则，命令按 argv 数组且 `shell:false` 执行；路径、URL、可编辑或无法解析来源拒绝。探测失败时不推断缺失，已装包与基础包不替换，不自动更新 apt 索引。安装可能执行包脚本，成功安装的依赖不参与回滚。
+
+- 备份**包含聊天记录**；勾选「附件」时还包含所选会话引用的图片和文件（可能是隐私图片/文档），
+  默认写到共享存储（手机上是 `/sdcard/Download/DSH-Go`），**不加密**。
   同一设备上的其它应用可能读到。介意就用 `--no-mirror`，备份只留在 App 私有目录。
 - 备份里的设置可能包含本机绝对路径（例如 `cordis.patch.yml` 里的模块路径）、`apiKeyEnv` 之类的
   **引用名**；不含 Key 本身。
@@ -41,7 +45,7 @@
   npm 插件按 `name@version` 交给 `dsh plugin add` 联网安装，**不校验 integrity**（本版本不解析 lockfile）。
 - 面板的「备份范围」视图会先估算大小：只遍历工作区**元数据**（文件名、大小），不读文件内容
   （`scanSecrets: false`），也不建目录；估算结果不写盘。上次的勾选存在
-  `$DSH_HOME/dsh-go-backup/panel.json`，只有四个 kind 名，不进归档、不共享。
+  `$DSH_HOME/dsh-go-backup/panel.json`，只存范围选择（kind 名与含已归档开关），不进归档、不共享。
 - 工作区备份是**选择性**的：文件名命中 `.env`、`*.pem`、`*.key`、`id_rsa*`、`*.p12`、`*credential*`、`*token*`
   的文件默认不打包（`.env.example/.sample/.template` 例外），要显式 `--include-sensitive` 才包含；
   内容命中（`sk-`、`Bearer`、`token=`、高熵串）只告警、不排除，而且内容扫描**默认关闭**：不加 `--scan`
@@ -58,8 +62,9 @@
 | 归档路径穿越 | `lib/core/paths.mjs` `isSafeArchivePath` | 拒绝绝对路径、`..`、反斜杠、NUL、换行 |
 | 共享存储权限 | `bin/dshgo-backup.mjs` | 启动时 `umask 077`，归档/sidecar 尝试 `chmod 0600`（共享存储可能忽略） |
 | 归档类型 | `lib/core/archive.mjs` | 只接受普通文件/目录，拒绝符号链接、硬链接、设备、FIFO |
-| 包内白名单 | `lib/core/manifest.mjs` `PREFIXES_BY_VERSION` | 按归档版本取表：v1 只允许 `manifest.json`、`sessions/`、`settings/`、`plugins/`，v2 另加 `workspace/`；读取用包自己的版本，v1 包夹带 `workspace/` 会被拒。导出、manifest 校验、条目校验三处都从这一张表派生 |
+| 包内白名单 | `lib/core/manifest.mjs` `PREFIXES_BY_VERSION` | 按归档版本取表：v1 只允许 `manifest.json`、`sessions/`、`settings/`、`plugins/`，v2 另加 `workspace/`，v3 另加 `attachments/` 与精确根文件 `environment.json`（只做整名匹配，同名目录/子路径拒绝）；读取用包自己的版本，v1 包夹带 `workspace/` 会被拒。导出、manifest 校验、条目校验三处都从同一组版本表派生 |
 | 归档成员集合 | `lib/core/archive.mjs` `verifyArchiveShape` | 解包前要求 tar 成员与 `manifest.files` 精确一致：未登记的文件、缺失的文件、白名单外的条目都拒绝 |
+| 附件目标（不可信归档） | `lib/core/attachments.mjs` `restoreAttachments` | 只写 `$DSH_HOME/attachments/v1`；根目录和各级父目录拒绝符号链接；每个条目先校验 id/名称/大小/sha256，归档文件与目标目录都用 `isInside` 约束；本机已有不同内容的文件保留并报告，不覆盖 |
 | 恢复来源 | `bin/dshgo-backup.mjs` `resolveRestoreArchive` | 只读私有目录；共享存储/下载目录里的归档必须先 `import`（`--recover-shared` 自动导入），共享盘的 sidecar 只作提示、不作可信锚点 |
 | 完整性 | 校验和 | 每个文件逐项比对 sha256；sidecar 存在时还校验整包 sha256（手工删掉 sidecar 会跳过整包校验） |
 | 恢复目标 | `lib/core/paths.mjs` `isInside` | 设置只写 `$DSH_HOME` 内，且拒绝符号链接路径 |

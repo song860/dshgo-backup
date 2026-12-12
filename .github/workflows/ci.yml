@@ -7,13 +7,21 @@ on:
 
 jobs:
   test:
+    # 22.15.0 is the declared floor (built-in zstd); 24 is what the app ships.
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22.15.0', '24']
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: ${{ matrix.node }}
+
+      - name: unit tests
+        run: node --test test/unit/*.test.mjs
 
       - name: synthetic end-to-end (temp DSH_HOME, no real data)
         run: node test/synthetic.mjs

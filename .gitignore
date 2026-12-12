@@ -46,3 +46,7 @@ Thumbs.db
 .dsh/
 .claude/
 .agents/
+
+# private local notes (human or AI) — never published
+*.local.md
+DEVELOPER-NOTES*.md
