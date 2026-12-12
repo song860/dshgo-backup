@@ -20,6 +20,14 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
 
+      # Engine settings are sanitized with the `yaml` copy the installed app
+      # resolves from its install root; without one the feature safely skips.
+      # Mirror that runtime dependency so CI exercises the real parse path.
+      - name: host YAML parser (same lookup as the running app)
+        run: |
+          sudo mkdir -p /opt/dsh && sudo chown "$USER" /opt/dsh
+          npm install --prefix /opt/dsh --no-save --no-package-lock --no-audit --no-fund yaml@2.9.1
+
       - name: unit tests
         run: node --test test/unit/*.test.mjs
 
