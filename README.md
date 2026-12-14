@@ -560,9 +560,11 @@ node "plugins/<safeName>/bin/dshgo-backup.mjs" restore <归档> --plugins auto -
 **始终不包含**：`.credentials.yaml`、`sessions/.dsh-go-lifecycle/`、`session.lock`、`package.json`、
 `node_modules`、`skills/`、缓存与搜索索引。附件默认不包含，需勾选「附件」或加 `--with sessions,attachments`（见「备份附件」）。
 
-**App 私有偏好不备份**：主题、宠物、语音、通知、精简模式这类只存在 App 里的设置，引擎读不到，归档里也没有，
-换机或重装后在 App 内重设即可。App 的 `设置 › 隐私与分享 › 分享配置` 能生成链接、二维码或文件，
-但怎么生成、文件落在哪、是什么格式都由 App 决定，本插件不读取、不代管。
+**设置项用 App 的分享配置备份**：默认模型、权限、网络、界面这类设置，连同插件、技能、个人偏好一起打包，
+和对话、工作区、附件分开保存：
+
+1. 备份：`全部功能 › 分享配置`，勾选后 `下一步 › 存为文件`，文件落在 `下载/DSH-Go`。
+2. 恢复：用 dsh-go 打开 `下载/DSH-Go` 里的 `.dshgo`，先看差异，勾选后应用。
 
 面板里选中备份后会出现「恢复设置」和「恢复引擎设置」两行（两段确认）：前者只写 `ui.json` / `AGENTS.md`，
 后者写渠道补丁、MCP、工作区（需重启引擎）。也可以只恢复设置、不写会话：
