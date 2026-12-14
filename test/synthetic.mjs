@@ -206,7 +206,7 @@ function makeNativePlugin(dir, {
   writePatch = true,
   dependencies,
   backup,
-  enginesDsh = '>=0.2.1-rc.2 <0.3.0-0',
+  enginesDsh = '>=0.2.1-rc.2 <0.3.0-0 || ^0.3.0-rc.1',
 } = {}) {
   rmSync(dir, { recursive: true, force: true })
   mkdirSync(join(dir, 'lib'), { recursive: true })
@@ -716,15 +716,17 @@ await testAsync('seeded restore repairs both sides of the cut and the engine can
     assert.equal(report.validation, 'dsh-v4')
     const require = createRequire(resolve(process.env.DSH_ROOT ?? '/opt/dsh', 'package.json'))
     const load = (name) => import(pathToFileURL(require.resolve(`@deepseek-ai/${name}`)).href)
-    const [{ Session, SessionLogOffset }, { DeepSeekAdapter }, { projectFilesToText }, { SessionLogDeepSeekService },
+    const [{ DeepSeekAdapter }, { projectFilesToText }, { SessionLogDeepSeekService },
       { Context }, { DeepSeekLlmApiExtensionRegistry }] = await Promise.all([
-      load('dsh-session'), load('dsh-llm-deepseek'), load('dsh-llm'), load('dsh-session-log-deepseek'),
+      load('dsh-llm-deepseek'), load('dsh-llm'), load('dsh-session-log-deepseek'),
       load('cordis'), load('dsh-deepseek-llm-api-extensions'),
     ])
     const reader = engine.catalog.createRestore(log.header, { recovery: 'strict', validation: 'current' })
     for (const event of rows) reader.decodeRow(event)
     const artifact = reader.finish()
-    const session = Session.fromRestore(copy.newId, artifact.events, artifact.header, SessionLogOffset(artifact.inheritedEventCount), 'detached')
+    const { restoreTestSession } = await import('./engine-session.mjs')
+    const ctx = new Context()
+    const session = await restoreTestSession(load, ctx, copy.newId, artifact)
     const projected = projectFilesToText(session.deriveMessages(), (ref) => {
       assert.deepEqual(ref, readableFile.attachment)
       return alias
@@ -733,12 +735,12 @@ await testAsync('seeded restore repairs both sides of the cut and the engine can
     assert.ok(projected.some(({ content }) => content.some(({ text }) => text?.includes('附件缺失'))))
     const bodies = []
     const fetch = globalThis.fetch
-    const ctx = new Context()
     const extensions = new DeepSeekLlmApiExtensionRegistry(ctx)
     ctx.provide('sessions', { get: (value) => value === copy.newId ? session : undefined })
     new SessionLogDeepSeekService(ctx, { enabled: { get: () => true }, maxBytes: 1024 * 1024 })
     const adapter = new DeepSeekAdapter({
-      prepareExtensions: (request) => extensions.prepare(request),
+      // Exercise official endpoint log preparation with a mocked transport only.
+      prepareExtensions: (request) => extensions.prepare({ ...request, hostname: 'api.deepseek.com' }),
       resolveAttachments: () => ({ readImageRequest() { throw new Error('missing attachment must not reach the request') } }),
       resolveAuth: () => ({ headers: {} }), resolveUserId: () => 'synthetic',
     })
@@ -3599,7 +3601,7 @@ test('export --with plugins bundles registered local plugins and records metadat
   assert.equal(entry.sourcePath, src)
   assert.deepEqual(entry.registered, { profiles: ['web'], bundles: true, dependency: `link:${src}` })
   assert.deepEqual(entry.contributes, { panels: ['thing'], sessionActions: ['thing-run'] })
-  assert.equal(entry.engines.dsh, '>=0.2.1-rc.2 <0.3.0-0')
+  assert.equal(entry.engines.dsh, '>=0.2.1-rc.2 <0.3.0-0 || ^0.3.0-rc.1')
   assert.equal(manifest.contains.plugins, 1)
 
   const members = tarMembers(res.result.archive)

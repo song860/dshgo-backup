@@ -613,7 +613,7 @@ function writeSmokePlugin(name) {
     type: 'module',
     main: 'lib/index.js',
     dsh: { bundle: { patch: './cordis.patch.yml' } },
-    engines: { dsh: '>=0.2.1-rc.2 <0.3.0-0', node: '>=22.15.0' },
+    engines: { dsh: '>=0.2.1-rc.2 <0.3.0-0 || ^0.3.0-rc.1', node: '>=22.15.0' },
     dshGo: { v: 1, contributes: { panels: [{ id: `${name}-panel` }] } },
   }, null, 2))
   writeFileSync(join(pluginSrc, name, 'lib', 'index.js'), 'export const name = 1\n')
@@ -885,7 +885,9 @@ writeFileSync(join(HOME, 'dsh-go-backup', 'jobs', restoreJob, 'status.json'), JS
   },
   error: null,
 }))
-assert.ok(JSON.stringify(panelView()).includes('落点与提醒'), 'the result is one tap away')
+actions.cancelSelection()
+assert.doesNotMatch(JSON.stringify(panelView()), /落点与提醒|恢复完成/)
+assert.ok(rowsOf(panelView()).some(row => row.action === 'openHistory'))
 const landedJson = detailJson()
 assert.ok(landedJson.includes(landedWs), 'the detail view names the directory the restore wrote')
 assert.ok(landedJson.includes('添加工作区'), 'and says the app list needs a manual add')
@@ -914,8 +916,9 @@ writeFileSync(join(HOME, 'dsh-go-backup', 'jobs', autoJob, 'status.json'), JSON.
   error: null,
 }))
 registryEnabled = true
-const pendingJson = JSON.stringify(panelView())
-assert.ok(pendingJson.includes('正在加入工作区'), `registration starts as pending: ${pendingJson.slice(0, 120)}`)
+panelView()
+const pendingJson = detailJson()
+assert.match(pendingJson, /正在加入/)
 await new Promise((resolve) => setTimeout(resolve, 20))
 const addedJson = detailJson()
 assert.ok(addedJson.includes('已加入 App 的工作区列表'), 'the landing directory is added to the host registry')
@@ -983,7 +986,10 @@ const freshPanel = await import(`../lib/index.js?again=${Date.now()}`)
 freshPanel.apply({ inject: (names, fn) => fn(hostCtx(restarted)) })
 const reopenedJson = JSON.stringify(restarted.panels.backup.view({}, { locale: 'zh-CN' }))
 assert.deepEqual(fakeRegistry.created, [], 'a reopened panel does not re-add an already handled restore')
-assert.ok(reopenedJson.includes('目录已不在'), 'the saved outcome shows instead of "正在加入"')
+assert.doesNotMatch(reopenedJson, /恢复完成|正在加入/)
+restarted.panels.backup.actions.openResult()
+assert.match(JSON.stringify(restarted.panels.backup.view()), /目录已经不在/)
+restarted.panels.backup.actions.closeResult()
 
 rmSync(join(HOME, 'dsh-go-backup', 'jobs', autoJob), { recursive: true, force: true })
 rmSync(join(HOME, 'dsh-go-backup', 'jobs', failedJob), { recursive: true, force: true })
@@ -1010,9 +1016,8 @@ writeFileSync(join(summaryDir, 'status.json'), JSON.stringify({
 }))
 // Registration is remembered by the ordinary panel data path.
 actions.cancelSelection()
-const partialNotice = panelView().children[0]
-assert.deepEqual(partialNotice, { type: 'callout', tone: 'warn', text: '部分完成' })
-assert.notDeepEqual(panelView().children[0], partialNotice)
+assert.match(JSON.stringify(panelView()), /关闭提醒/)
+assert.match(JSON.stringify(panelView()), /部分完成/)
 
 await new Promise((resolve) => setTimeout(resolve, 20))
 const resultCard = panelView().children.find((child) => child.type === 'stack' && child.children?.[0]?.text === '部分完成')
@@ -1031,11 +1036,44 @@ writeFileSync(join(summaryDir, 'status.json'), JSON.stringify({
   startedAt: '2100-01-01T00:00:00.000Z', updatedAt: '2100-01-01T00:00:00.000Z', error: longReason,
 }))
 const failedView = panelView()
-assert.deepEqual(failedView.children[0], { type: 'callout', tone: 'bad', text: '恢复失败' })
-assert.notDeepEqual(panelView().children[0], failedView.children[0])
+assert.match(JSON.stringify(panelView()), /关闭提醒/)
 const failureCard = failedView.children.find((child) => child.type === 'stack' && child.children?.[0]?.text === '恢复失败')
 assert.ok(failureCard.children.some((child) => child.text === '恢复时发生错误，请查看详情。'))
 assert.ok(detailJson().includes(longReason), 'full failure belongs to details')
+{
+const dismiss = rowsOf(failedView).find(row => row.action?.id === 'dismissNotice')
+actions.dismissNotice({}, { value: dismiss.action.args })
+assert.doesNotMatch(JSON.stringify(panelView()), /恢复失败|关闭提醒/)
+const restarted = { panels: {}, handlers: {} }
+apply({ inject: (_, fn) => fn(hostCtx(restarted)) })
+const reopened = restarted.panels.backup
+assert.doesNotMatch(JSON.stringify(reopened.view()), /恢复失败|关闭提醒/)
+reopened.actions.openHistory()
+const historyRows = rowsOf(reopened.view())
+assert.equal(historyRows[0].action.args.jobId, summaryJob)
+assert.ok(historyRows.length <= 20 && historyRows.length > 1)
+reopened.actions.openResult({}, { value: historyRows[0].action.args })
+assert.match(JSON.stringify(reopened.view()), /本次恢复失败/)
+reopened.actions.closeResult()
+assert.equal(reopened.view().title, '任务记录')
+reopened.actions.openResult({}, { value: historyRows[1].action.args })
+assert.doesNotMatch(JSON.stringify(reopened.view()), /本次恢复失败|armRollback/)
+assert.ok(reopened.actions.armRollback().toast)
+reopened.actions.closeResult()
+reopened.actions.closeHistory()
+for (const kind of ['restore', 'rollback', 'export', 'export-session']) {
+  const job = { id: summaryJob, kind, startedAt: '2100-01-01T00:00:00.000Z', updatedAt: new Date().toISOString(), pid: process.pid }
+  const writeJob = state => writeFileSync(join(summaryDir, 'status.json'), JSON.stringify({ ...job, state }))
+  writeJob('running')
+  assert.match(JSON.stringify(reopened.view()), /进行中/)
+  writeJob('done')
+  assert.match(JSON.stringify(reopened.view()), /完成/)
+  assert.doesNotMatch(JSON.stringify(reopened.view()), /恢复完成|回滚完成|查看任务详情|查看恢复详情/)
+  const fresh = { panels: {}, handlers: {} }
+  apply({ inject: (_, fn) => fn(hostCtx(fresh)) })
+  assert.doesNotMatch(JSON.stringify(fresh.panels.backup.view()), /恢复完成|回滚完成|查看任务详情|查看恢复详情/)
+}
+}
 writeFileSync(join(summaryDir, 'status.json'), JSON.stringify({
   id: summaryJob, kind: 'export', state: 'partial', logFile: 'sample.log',
   startedAt: '2100-01-01T00:00:00.000Z', updatedAt: '2100-01-01T00:00:00.000Z',
@@ -1047,9 +1085,9 @@ writeFileSync(join(summaryDir, 'status.json'), JSON.stringify({
   },
 }))
 const exportDetail = JSON.parse(detailJson())
-assert.equal(exportDetail.children[0].tone, 'warn')
-assert.deepEqual(exportDetail.children[1].items, [['归档大小', '2 KB'], ['会话', '2 条'], ['插件与预设', '2 个 · 预设/扩展包 1 个'], ['插件数据', '5 个文件'], ['依赖清单', '129 项']])
-const warningLines = exportDetail.children.filter(child => child.type === 'text').map(child => child.text)
+assert.equal(exportDetail.children.find(child => child.type === 'callout').tone, 'warn')
+assert.deepEqual(exportDetail.children.find(child => child.type === 'keyValue').items, [['归档大小', '2 KB'], ['会话', '2 条'], ['插件与预设', '2 个 · 预设/扩展包 1 个'], ['插件数据', '5 个文件'], ['依赖清单', '129 项']])
+const warningLines = exportDetail.children.filter(child => child.type === 'text' && /^(提示 ·|· )/.test(child.text)).map(child => child.text)
 assert.deepEqual(warningLines, ['提示 · 1 条', '· 插件 reasonix-token-hud-dshgo 是 npm 包（1.0.0-android），只记录版本不打包源码，恢复时需要联网'])
 assert.ok(warningLines.every(line => !line.includes('…')), 'warnings show the full text')
 const logAction = rowsOf(exportDetail).find(row => row.title === '复制日志路径').action

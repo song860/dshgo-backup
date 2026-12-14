@@ -66,13 +66,15 @@ test('plain and zstd recovery keep only complete records from a torn tail', () =
   assert.deepEqual(compressedLog.frames, [], 'recovered records require reframing')
 })
 
+import { restoreTestSession } from '../engine-session.mjs'
+
 test('installed v4 admission and official request contribution use a fresh watermark', async (t) => {
   const engine = await loadSessionEngine()
   if (!engine) return t.skip('DSH engine unavailable')
   const require = createRequire(resolve(process.env.DSH_ROOT ?? '/opt/dsh', 'package.json'))
   const load = (name) => import(pathToFileURL(require.resolve(`@deepseek-ai/${name}`)).href)
-  const [{ Session, SessionLogOffset }, { SessionLogDeepSeekService }, { Context }] = await Promise.all([
-    load('dsh-session'), load('dsh-session-log-deepseek'), load('cordis'),
+  const [{ SessionLogDeepSeekService }, { Context }] = await Promise.all([
+    load('dsh-session-log-deepseek'), load('cordis'),
   ])
   const source = makeLog(header(), [message(0), acceptance(1, OLD, 0), message(2)])
   function admit(head, events) {
@@ -84,22 +86,22 @@ test('installed v4 admission and official request contribution use a fresh water
   const restored = rewriteSession({ log: source, parsed: readSessionEvents(source), newId: NEW })
   validateRestoredSession({ ...restored, tornTail: false }, { id: NEW, cut: 0, events: 3 }, engine)
   const admitted = admit(restored.header, restored.events)
-  const session = Session.fromRestore(NEW, admitted.events, admitted.header, SessionLogOffset(admitted.inheritedEventCount), 'detached')
   const ctx = new Context()
+  const session = await restoreTestSession(load, ctx, NEW, admitted)
   let prepare
   ctx.provide('sessions', { get: (id) => id === NEW ? session : undefined })
-  ctx.provide('deepseekLlmApiExtensions', { register: (name, extension) => {
+  ctx.provide('deepseekLlmApiExtensions', { registerHeader() {}, register: (name, extension) => {
     assert.equal(name, 'dsh_session_log')
     prepare = extension.prepare
   } })
   new SessionLogDeepSeekService(ctx, { enabled: { get: () => true }, maxBytes: 1024 * 1024 })
-  const first = prepare({ sessionId: NEW })
+  const first = await prepare({ sessionId: NEW, hostname: 'api.deepseek.com' })
   assert.equal(first.value.session.id, NEW)
   assert.equal(first.value.afterSeq, -1)
   assert.deepEqual(first.value.events.slice(0, 3).map(({ seq }) => seq), [0, 1, 2])
   assert.equal(first.value.events[1].data.sessionId, OLD)
   first.accept()
-  const next = prepare({ sessionId: NEW })
+  const next = await prepare({ sessionId: NEW, hostname: 'api.deepseek.com' })
   assert.equal(next.value.afterSeq, first.value.throughSeq)
   assert.equal(next.value.events[0].seq, first.value.throughSeq + 1)
   assert.equal(next.value.events[0].data.sessionId, NEW)

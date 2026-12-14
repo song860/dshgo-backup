@@ -34,7 +34,7 @@ node bin/dshgo-backup.mjs restore <归档> --all
 | Android + DSH Go App 1.8.2 + DSH 0.2.2-rc.1 + Node 24.22.1 | 面板与命令行均已实测（作者环境） |
 | GitHub Actions `ubuntu-latest`，Node 22.15.0 与 24 | 每次提交与 PR 由 CI 运行单元、端到端与面板烟测 |
 | macOS / Windows | **未实测**，需另行确认 GNU tar 可用；面板需要 Android 上的 DSH Go |
-| DSH 0.3.x | **未实测**；`engines.dsh` 会拒绝安装，处理见「版本不匹配怎么办」 |
+| DSH 0.3.0-rc.1 + Node 24.22.3 | 0.2.11 起支持，仍使用 v4 会话格式。其他 0.3.x 版本未实测。 |
 
 表中的「实测」指完整跑过导出与恢复；没有列出的组合请先做一次小范围试导，确认能恢复再依赖。
 
